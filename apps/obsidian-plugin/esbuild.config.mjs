@@ -9,6 +9,7 @@ mkdirSync(outDir, { recursive: true });
 function copyStaticAssets() {
   copyFileSync("manifest.json", `${outDir}/manifest.json`);
   copyFileSync("styles.css", `${outDir}/styles.css`);
+  copyFileSync("manifest.json", "../../manifest.json");
 }
 
 const context = await esbuild.context({
