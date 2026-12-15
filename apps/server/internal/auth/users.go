@@ -64,7 +64,11 @@ func (s *Service) RegisterUser(ctx context.Context, input RegisterUserInput) (*A
 	}
 	// First user initializes the server directly; subsequent registrations require bootstrapSecret.
 	if hasUsers {
-		if subtle.ConstantTimeCompare([]byte(input.BootstrapSecret), []byte(s.bootstrapSecret)) != 1 {
+		expectedSecret, err := s.GetBootstrapSecret(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if subtle.ConstantTimeCompare([]byte(input.BootstrapSecret), []byte(expectedSecret)) != 1 {
 			return nil, ErrInvalidBootstrapSecret
 		}
 	}

@@ -94,6 +94,8 @@ func (s *Server) routes() {
 	// V1.0 Admin, Version History, Restore & Backup endpoints
 	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
 	s.mux.HandleFunc("GET /api/v1/admin/plugins", s.handleAdminPlugins)
+	s.mux.HandleFunc("GET /api/v1/admin/settings", s.handleGetAdminSettings)
+	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleUpdateAdminSettings)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files", s.handleListFiles)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/{fileId}/versions", s.handleListFileVersions)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/{fileId}/restore", s.handleRestoreFileVersion)
@@ -556,6 +558,47 @@ func (s *Server) handleAdminPlugins(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"plugins": plugins})
+}
+
+func (s *Server) handleGetAdminSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusUnauthorized, "admin login required")
+		return
+	}
+	secret, err := s.authSvc.GetBootstrapSecret(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load settings")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bootstrapSecret": secret,
+	})
+}
+
+func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusUnauthorized, "admin login required")
+		return
+	}
+	var req struct {
+		BootstrapSecret string `json:"bootstrapSecret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := s.authSvc.SetBootstrapSecret(r.Context(), strings.TrimSpace(req.BootstrapSecret)); err != nil {
+		if errors.Is(err, auth.ErrWeakBootstrapSecret) {
+			writeError(w, http.StatusBadRequest, "密钥长度至少需要 6 位字符")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to save settings")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":         true,
+		"bootstrapSecret": strings.TrimSpace(req.BootstrapSecret),
+	})
 }
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {

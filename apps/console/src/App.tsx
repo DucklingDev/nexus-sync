@@ -110,7 +110,7 @@ export function App() {
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
   // Dashboard state
-  const [tab, setTab] = useState<"overview" | "devices" | "plugins" | "files">("overview");
+  const [tab, setTab] = useState<"overview" | "devices" | "plugins" | "files" | "settings">("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
@@ -118,6 +118,9 @@ export function App() {
   const [files, setFiles] = useState<FileRecord[]>([]);
   const [selectedFile, setSelectedFile] = useState<FileRecord | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
+  const [adminBootstrapSecret, setAdminBootstrapSecret] = useState<string>("");
+  const [showSecret, setShowSecret] = useState<boolean>(false);
+  const [savingSettings, setSavingSettings] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
 
@@ -196,14 +199,16 @@ export function App() {
     if (!currentUser) return;
     try {
       setError("");
-      const [ov, pl, bk] = await Promise.all([
+      const [ov, pl, bk, st] = await Promise.all([
         apiFetch("/api/v1/admin/overview") as Promise<OverviewData>,
         apiFetch("/api/v1/admin/plugins") as Promise<{ plugins: PluginSummary[] }>,
-        apiFetch("/api/v1/backups") as Promise<{ backups: BackupInfo[] }>
+        apiFetch("/api/v1/backups") as Promise<{ backups: BackupInfo[] }>,
+        apiFetch("/api/v1/admin/settings") as Promise<{ bootstrapSecret: string }>
       ]);
       setOverview(ov);
       setPlugins(pl.plugins ?? []);
       setBackups(bk.backups ?? []);
+      setAdminBootstrapSecret(st.bootstrapSecret ?? "");
       if (ov.vaults.length > 0 && !ov.vaults.some((v) => v.id === selectedVault)) {
         setSelectedVault(ov.vaults[0]!.id);
       }
@@ -341,6 +346,41 @@ export function App() {
       body: JSON.stringify({ platform, enabled, channel: "stable" })
     });
     setNotice(`已更新 ${pluginId} 在 ${platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
+  };
+
+  const handleGenerateRandomSecret = () => {
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    setAdminBootstrapSecret(`nxs-key-${hex}`);
+    setShowSecret(true);
+  };
+
+  const handleSaveBootstrapSecret = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSavingSettings(true);
+    try {
+      const res = (await apiFetch("/api/v1/admin/settings", {
+        method: "PUT",
+        body: JSON.stringify({ bootstrapSecret: adminBootstrapSecret.trim() })
+      })) as { bootstrapSecret: string };
+      setAdminBootstrapSecret(res.bootstrapSecret);
+      setNotice("已更新 Bootstrap Secret 并立即生效（新设备注册请使用新密钥，已连接设备不受影响）");
+    } catch (err) {
+      setError(`保存密钥失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleCopySecret = async () => {
+    try {
+      await navigator.clipboard.writeText(adminBootstrapSecret);
+      setNotice("已复制 Bootstrap Secret 到剪贴板");
+    } catch {
+      setError("复制失败，请手动选中复制");
+    }
   };
 
   if (authLoading) {
@@ -536,6 +576,12 @@ export function App() {
           onClick={() => setTab("files")}
         >
           文件与版本恢复 ({overview?.totalFiles ?? 0})
+        </button>
+        <button
+          className={`tab-btn ${tab === "settings" ? "active" : ""}`}
+          onClick={() => setTab("settings")}
+        >
+          系统设置
         </button>
       </div>
 
@@ -759,6 +805,57 @@ export function App() {
               </table>
             )}
           </div>
+        </div>
+      )}
+
+      {tab === "settings" && (
+        <div className="card" style={{ maxWidth: 640 }}>
+          <h3 style={{ marginTop: 0 }}>安全与入网密钥 (Bootstrap Secret)</h3>
+          <p style={{ fontSize: 13, color: "var(--muted)", marginTop: 0 }}>
+            用于新设备首次绑定（Obsidian 插件注册设备）以及后台注册新管理员账号。修改后立即持久化生效，无需重启服务，也不会断开已连接的设备。
+          </p>
+          <form onSubmit={(e) => void handleSaveBootstrapSecret(e)}>
+            <div className="field">
+              <label>当前 Bootstrap Secret</label>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  required
+                  minLength={6}
+                  type={showSecret ? "text" : "password"}
+                  value={adminBootstrapSecret}
+                  onChange={(e) => setAdminBootstrapSecret(e.target.value)}
+                  placeholder="至少 6 位字符"
+                  style={{ flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setShowSecret((s) => !s)}
+                >
+                  {showSecret ? "隐藏" : "显示"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => void handleCopySecret()}
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+              <button type="submit" disabled={savingSettings}>
+                {savingSettings ? "保存中..." : "保存新密钥"}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={handleGenerateRandomSecret}
+              >
+                随机生成强密钥
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
