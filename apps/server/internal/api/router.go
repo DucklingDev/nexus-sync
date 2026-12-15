@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nexus-sync/nexus/apps/server/internal/auth"
+	"github.com/nexus-sync/nexus/apps/server/internal/registry"
 	"github.com/nexus-sync/nexus/apps/server/internal/storage"
 	syncsvc "github.com/nexus-sync/nexus/apps/server/internal/sync"
 	"github.com/nexus-sync/nexus/apps/server/internal/ws"
@@ -18,18 +20,22 @@ import (
 const maxBlobSizeBytes = 100 << 20 // 100 MiB per blob upload in V0.2
 
 type Server struct {
-	authSvc *auth.Service
-	syncSvc *syncsvc.Service
-	hub     *ws.Hub
-	mux     *http.ServeMux
+	authSvc       *auth.Service
+	syncSvc       *syncsvc.Service
+	registrySvc   *registry.Service
+	publishSecret string
+	hub           *ws.Hub
+	mux           *http.ServeMux
 }
 
-func NewServer(authSvc *auth.Service, syncSvc *syncsvc.Service, hub *ws.Hub) *Server {
+func NewServer(authSvc *auth.Service, syncSvc *syncsvc.Service, registrySvc *registry.Service, publishSecret string, hub *ws.Hub) *Server {
 	s := &Server{
-		authSvc: authSvc,
-		syncSvc: syncSvc,
-		hub:     hub,
-		mux:     http.NewServeMux(),
+		authSvc:       authSvc,
+		syncSvc:       syncSvc,
+		registrySvc:   registrySvc,
+		publishSecret: publishSecret,
+		hub:           hub,
+		mux:           http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -37,7 +43,7 @@ func NewServer(authSvc *auth.Service, syncSvc *syncsvc.Service, hub *ws.Hub) *Se
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Nexus-Publish-Secret")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -58,6 +64,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/blobs/{sha256}", s.handleGetBlob)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/push", s.handlePushFile)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/changes", s.handleListChanges)
+
+	// V0.3 Private Plugin Registry endpoints
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/publish", s.handlePublishPlugin)
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/rollback", s.handleRollbackPlugin)
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/policy", s.handleSetPluginPolicy)
+	s.mux.HandleFunc("GET /api/v1/registry/desired", s.handleDesiredPlugins)
+	s.mux.HandleFunc("GET /api/v1/registry/blobs/{sha256}", s.handleGetRegistryBlob)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +244,149 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, changes)
+}
+
+func (s *Server) authorizePublisher(r *http.Request) bool {
+	provided := r.Header.Get("X-Nexus-Publish-Secret")
+	if provided == "" || s.publishSecret == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.publishSecret)) == 1
+}
+
+func (s *Server) handlePublishPlugin(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "publish secret required")
+		return
+	}
+	var input registry.PublishInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBlobSizeBytes)).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	rel, err := s.registrySvc.Publish(r.Context(), input)
+	if err != nil {
+		switch {
+		case errors.Is(err, registry.ErrInvalidPluginID),
+			errors.Is(err, registry.ErrInvalidSignature),
+			errors.Is(err, registry.ErrInvalidChannel):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, registry.ErrDowngradeNotAllowed):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": rel.PluginID,
+		"version":  rel.Version,
+		"action":   "release",
+	})
+	writeJSON(w, http.StatusCreated, rel)
+}
+
+func (s *Server) handleRollbackPlugin(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "publish secret required")
+		return
+	}
+	pluginID := r.PathValue("pluginId")
+	var req struct {
+		TargetVersion string `json:"targetVersion"`
+		Channel       string `json:"channel"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	rel, err := s.registrySvc.Rollback(r.Context(), pluginID, req.Channel, req.TargetVersion)
+	if err != nil {
+		if errors.Is(err, registry.ErrReleaseNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": rel.PluginID,
+		"version":  rel.Version,
+		"action":   "rollback",
+	})
+	writeJSON(w, http.StatusOK, rel)
+}
+
+func (s *Server) handleSetPluginPolicy(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "publish secret required")
+		return
+	}
+	pluginID := r.PathValue("pluginId")
+	var input registry.PolicyInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	input.PluginID = pluginID
+	if err := s.registrySvc.SetPolicy(r.Context(), input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": pluginID,
+		"version":  input.PinnedVersion,
+		"action":   "policy",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true})
+}
+
+func (s *Server) handleDesiredPlugins(w http.ResponseWriter, r *http.Request) {
+	device, err := s.authenticateRequest(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	platform := r.URL.Query().Get("platform")
+	if platform == "" {
+		platform = device.Platform
+	}
+	desired, err := s.registrySvc.DesiredForPlatform(r.Context(), platform)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to compute desired plugins")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"platform": platform,
+		"plugins":  desired,
+	})
+}
+
+func (s *Server) handleGetRegistryBlob(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.authenticateRequest(r); err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	sha := r.PathValue("sha256")
+	data, err := s.registrySvc.Blobs().Get(sha)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrInvalidHash):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, storage.ErrBlobNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "failed to read plugin blob")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-SHA256", sha)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (*auth.Device, error) {

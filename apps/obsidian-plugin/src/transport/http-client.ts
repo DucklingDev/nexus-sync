@@ -1,5 +1,7 @@
 import type {
+  DesiredPluginsResponse,
   DeviceInfo,
+  DevicePlatform,
   HealthResponse,
   PushConflictResponse,
   PushFileRequest,
@@ -21,7 +23,12 @@ export interface SyncTransport {
   listChanges(vaultId: string, sinceSeq: number): Promise<SyncChangesResponse>;
 }
 
-export class NexusHttpClient implements SyncTransport {
+export interface RegistryTransport {
+  getDesiredPlugins(platform: DevicePlatform): Promise<DesiredPluginsResponse>;
+  getRegistryBlob(sha256: string): Promise<ArrayBuffer>;
+}
+
+export class NexusHttpClient implements SyncTransport, RegistryTransport {
   constructor(
     private readonly getBaseUrl: () => string,
     private readonly getToken: () => string
@@ -121,5 +128,27 @@ export class NexusHttpClient implements SyncTransport {
       headers: this.authHeaders()
     });
     return res.json as SyncChangesResponse;
+  }
+
+  async getDesiredPlugins(platform: DevicePlatform): Promise<DesiredPluginsResponse> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/registry/desired?platform=${encodeURIComponent(platform)}`),
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    return res.json as DesiredPluginsResponse;
+  }
+
+  async getRegistryBlob(sha256: string): Promise<ArrayBuffer> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/registry/blobs/${encodeURIComponent(sha256)}`),
+      method: "GET",
+      headers: this.authHeaders(),
+      throw: false
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`getRegistryBlob failed (${res.status}): ${res.text}`);
+    }
+    return res.arrayBuffer;
   }
 }

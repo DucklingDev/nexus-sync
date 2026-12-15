@@ -37,6 +37,7 @@ export type WSMessageType =
   | "pong"
   | "device.status"
   | "sync.change"
+  | "plugin.update"
   | "error";
 
 export interface WSMessage<T = unknown> {
@@ -141,4 +142,72 @@ export interface PushConflictResponse {
 export interface WSSyncChangePayload {
   vaultId: string;
   event: SyncChangeEvent;
+}
+
+// --- V0.3 Private Plugin Registry & Auto-Distribution ---
+
+export type ReleaseChannel = "stable" | "dev";
+
+export interface PluginReleaseMeta {
+  pluginId: string;
+  name: string;
+  description: string;
+  author: string;
+  version: string;
+  channel: ReleaseChannel;
+  minAppVersion: string;
+  isDesktopOnly: boolean;
+  mainJsSha256: string;
+  manifestSha256: string;
+  stylesCssSha256?: string;
+  signatureEd25519: string;
+  publicKeyEd25519: string;
+  releasedAt: string;
+}
+
+export interface PluginDistributionPolicy {
+  pluginId: string;
+  platform: DevicePlatform;
+  enabled: boolean;
+  pinnedVersion?: string;
+  channel: ReleaseChannel;
+}
+
+export interface DesiredPluginState {
+  pluginId: string;
+  action: "install" | "uninstall";
+  allowDowngrade?: boolean;
+  release?: PluginReleaseMeta;
+}
+
+export interface DesiredPluginsResponse {
+  platform: DevicePlatform;
+  plugins: DesiredPluginState[];
+}
+
+export interface PublishPluginRequest {
+  pluginId: string;
+  name: string;
+  description: string;
+  author: string;
+  version: string;
+  channel: ReleaseChannel;
+  minAppVersion: string;
+  isDesktopOnly: boolean;
+  mainJsBase64: string;
+  manifestBase64: string;
+  stylesCssBase64?: string;
+  signatureEd25519: string;
+  publicKeyEd25519: string;
+}
+
+export interface RollbackPluginRequest {
+  targetVersion: string;
+  channel: ReleaseChannel;
+}
+
+export interface WSPluginUpdatePayload {
+  pluginId: string;
+  version: string;
+  action: "release" | "rollback" | "policy";
 }
