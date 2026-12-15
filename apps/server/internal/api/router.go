@@ -69,6 +69,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegisterUser)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLoginUser)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogoutUser)
 	s.mux.HandleFunc("POST /api/v1/devices/register", s.handleRegisterDevice)
 	s.mux.HandleFunc("GET /api/v1/devices", s.handleListDevices)
 	s.mux.HandleFunc("POST /api/v1/devices/{id}/revoke", s.handleRevokeDevice)
@@ -108,6 +112,67 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"protocolVersion": ws.ProtocolVersion,
 		"serverTime":      time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	initialized, err := s.authSvc.HasUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check auth status")
+		return
+	}
+	user := s.authenticateUserRequest(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"initialized":   initialized,
+		"authenticated": user != nil,
+		"user":          user,
+	})
+}
+
+func (s *Server) handleRegisterUser(w http.ResponseWriter, r *http.Request) {
+	var input auth.RegisterUserInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	res, err := s.authSvc.RegisterUser(r.Context(), input)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, auth.ErrInvalidBootstrapSecret):
+			writeError(w, http.StatusForbidden, "注册新账号需要正确的 Bootstrap Secret")
+		case errors.Is(err, auth.ErrUserExists):
+			writeError(w, http.StatusConflict, "用户名已存在")
+		default:
+			writeError(w, http.StatusInternalServerError, "failed to register user")
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleLoginUser(w http.ResponseWriter, r *http.Request) {
+	var input auth.LoginInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	res, err := s.authSvc.LoginUser(r.Context(), input)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to login")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleLogoutUser(w http.ResponseWriter, r *http.Request) {
+	token := extractBearerToken(r)
+	_ = s.authSvc.LogoutSession(r.Context(), token)
+	writeJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +341,9 @@ func (s *Server) handleListChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authorizePublisher(r *http.Request) bool {
+	if s.authenticateUserRequest(r) != nil {
+		return true
+	}
 	provided := r.Header.Get("X-Nexus-Publish-Secret")
 	if provided == "" || s.publishSecret == "" {
 		return false
@@ -604,15 +672,30 @@ func (s *Server) consoleFileHandler() http.Handler {
 	})
 }
 
-func (s *Server) authenticateRequest(r *http.Request) (*auth.Device, error) {
-	token := ""
-	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
-		token = strings.TrimPrefix(header, "Bearer ")
-	} else if q := r.URL.Query().Get("token"); q != "" {
-		// Browser/Mobile WebSocket API cannot set custom Authorization headers.
-		token = q
+func (s *Server) authenticateUserRequest(r *http.Request) *auth.User {
+	token := extractBearerToken(r)
+	if token == "" {
+		return nil
 	}
-	return s.authSvc.Authenticate(r.Context(), token)
+	u, err := s.authSvc.AuthenticateUserSession(r.Context(), token)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
+func extractBearerToken(r *http.Request) string {
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		return strings.TrimPrefix(header, "Bearer ")
+	}
+	if q := r.URL.Query().Get("token"); q != "" {
+		return q
+	}
+	return ""
+}
+
+func (s *Server) authenticateRequest(r *http.Request) (*auth.Device, error) {
+	return s.authSvc.Authenticate(r.Context(), extractBearerToken(r))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

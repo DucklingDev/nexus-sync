@@ -1,4 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+
+interface UserInfo {
+  id: string;
+  username: string;
+  role: string;
+  createdAt: string;
+}
+
+interface AuthStatus {
+  initialized: boolean;
+  authenticated: boolean;
+  user: UserInfo | null;
+}
 
 interface VaultSummary {
   id: string;
@@ -77,17 +90,26 @@ function formatBytes(bytes: number): string {
 }
 
 export function App() {
-  const defaultOrigin =
+  const apiBase =
     typeof window !== "undefined" && window.location.port !== "5173"
       ? window.location.origin
       : "http://127.0.0.1:8787";
 
-  const [serverUrl, setServerUrl] = useState(
-    () => localStorage.getItem("nexus_console_url") || defaultOrigin
-  );
-  const [secret, setSecret] = useState(
-    () => localStorage.getItem("nexus_console_secret") || "dev-bootstrap-secret"
-  );
+  const [token, setToken] = useState<string>(() => localStorage.getItem("nexus_session_token") || "");
+  const [authLoading, setAuthLoading] = useState(true);
+  const [initialized, setInitialized] = useState(true);
+  const [currentUser, setCurrentUser] = useState<UserInfo | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+
+  // Auth form fields
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [bootstrapSecret, setBootstrapSecret] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [submittingAuth, setSubmittingAuth] = useState(false);
+
+  // Dashboard state
   const [tab, setTab] = useState<"overview" | "devices" | "plugins" | "files">("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
@@ -101,29 +123,79 @@ export function App() {
 
   const apiFetch = useCallback(
     async (path: string, init?: RequestInit) => {
-      const base = serverUrl.replace(/\/+$/, "");
-      const res = await fetch(`${base}${path}`, {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...((init?.headers as Record<string, string>) ?? {})
+      };
+      if (token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+      const res = await fetch(`${apiBase}${path}`, {
         ...init,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Nexus-Publish-Secret": secret,
-          ...(init?.headers ?? {})
-        }
+        headers
       });
+      if (res.status === 401 && path !== "/api/v1/auth/login") {
+        localStorage.removeItem("nexus_session_token");
+        setToken("");
+        setCurrentUser(null);
+      }
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`${res.status}: ${text}`);
+        let msg = `${res.status}`;
+        try {
+          const body = (await res.json()) as { error?: string };
+          if (body.error) msg = body.error;
+        } catch {
+          msg = await res.text();
+        }
+        throw new Error(msg);
       }
       return res.json();
     },
-    [serverUrl, secret]
+    [apiBase, token]
   );
 
+  // Check server auth status on startup / token change
+  useEffect(() => {
+    let cancelled = false;
+    async function checkStatus() {
+      setAuthLoading(true);
+      try {
+        const headers: Record<string, string> = {};
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+        const res = await fetch(`${apiBase}/api/v1/auth/status`, { headers });
+        const data = (await res.json()) as AuthStatus;
+        if (cancelled) return;
+        setInitialized(data.initialized);
+        if (!data.initialized) {
+          setAuthMode("register");
+        }
+        if (data.authenticated && data.user) {
+          setCurrentUser(data.user);
+        } else {
+          setCurrentUser(null);
+          if (token) {
+            localStorage.removeItem("nexus_session_token");
+            setToken("");
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAuthError(`无法连接 Nexus Server：${err instanceof Error ? err.message : String(err)}`);
+        }
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    }
+    void checkStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase, token]);
+
   const loadAll = useCallback(async () => {
+    if (!currentUser) return;
     try {
       setError("");
-      localStorage.setItem("nexus_console_url", serverUrl);
-      localStorage.setItem("nexus_console_secret", secret);
       const [ov, pl, bk] = await Promise.all([
         apiFetch("/api/v1/admin/overview") as Promise<OverviewData>,
         apiFetch("/api/v1/admin/plugins") as Promise<{ plugins: PluginSummary[] }>,
@@ -136,13 +208,13 @@ export function App() {
         setSelectedVault(ov.vaults[0]!.id);
       }
     } catch (err) {
-      setError(`连接服务端失败：${err instanceof Error ? err.message : String(err)}`);
+      setError(`加载数据失败：${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [apiFetch, serverUrl, secret, selectedVault]);
+  }, [apiFetch, currentUser, selectedVault]);
 
   const loadFiles = useCallback(
     async (vaultId: string) => {
-      if (!vaultId) return;
+      if (!vaultId || !currentUser) return;
       try {
         const data = (await apiFetch(
           `/api/v1/vaults/${encodeURIComponent(vaultId)}/files`
@@ -152,7 +224,7 @@ export function App() {
         setError(`加载文件失败：${String(err)}`);
       }
     },
-    [apiFetch]
+    [apiFetch, currentUser]
   );
 
   const loadVersions = async (file: FileRecord) => {
@@ -168,14 +240,69 @@ export function App() {
   };
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (currentUser) {
+      void loadAll();
+    }
+  }, [currentUser, loadAll]);
 
   useEffect(() => {
-    if (tab === "files" && selectedVault) {
+    if (currentUser && tab === "files" && selectedVault) {
       void loadFiles(selectedVault);
     }
-  }, [tab, selectedVault, loadFiles]);
+  }, [currentUser, tab, selectedVault, loadFiles]);
+
+  const handleAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError("");
+
+    if (authMode === "register" && password !== confirmPassword) {
+      setAuthError("两次输入的密码不一致");
+      return;
+    }
+
+    setSubmittingAuth(true);
+    try {
+      const endpoint = authMode === "register" ? "/api/v1/auth/register" : "/api/v1/auth/login";
+      const payload =
+        authMode === "register"
+          ? { username, password, bootstrapSecret: initialized ? bootstrapSecret : "" }
+          : { username, password };
+
+      const res = await fetch(`${apiBase}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const body = (await res.json()) as { token?: string; user?: UserInfo; error?: string };
+      if (!res.ok || !body.token || !body.user) {
+        throw new Error(body.error || `请求失败 (${res.status})`);
+      }
+      localStorage.setItem("nexus_session_token", body.token);
+      setToken(body.token);
+      setCurrentUser(body.user);
+      setInitialized(true);
+      setPassword("");
+      setConfirmPassword("");
+      setBootstrapSecret("");
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmittingAuth(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    localStorage.removeItem("nexus_session_token");
+    setToken("");
+    setCurrentUser(null);
+    setOverview(null);
+    setAuthMode("login");
+  };
 
   const handleRevokeDevice = async (deviceId: string) => {
     await apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, { method: "POST" });
@@ -216,31 +343,148 @@ export function App() {
     setNotice(`已更新 ${pluginId} 在 ${platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
   };
 
+  if (authLoading) {
+    return (
+      <div className="auth-page">
+        <div className="auth-card" style={{ textAlign: "center", color: "var(--muted)" }}>
+          正在连接 Nexus Server...
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="auth-page">
+        <form className="auth-card" onSubmit={(e) => void handleAuthSubmit(e)}>
+          <h1>Nexus Console</h1>
+          <p className="auth-subtitle">
+            {!initialized
+              ? "首次启动：请创建你的管理员账号"
+              : authMode === "login"
+                ? "请登录你的私有知识库管理后台"
+                : "注册新管理员账号（需验证 Bootstrap Secret）"}
+          </p>
+
+          {authError && <div className="error-box">{authError}</div>}
+
+          <div className="field">
+            <label>用户名</label>
+            <input
+              required
+              minLength={3}
+              autoFocus
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="至少 3 位字符"
+            />
+          </div>
+
+          <div className="field">
+            <label>密码</label>
+            <input
+              required
+              minLength={6}
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="至少 6 位字符"
+            />
+          </div>
+
+          {authMode === "register" && (
+            <div className="field">
+              <label>确认密码</label>
+              <input
+                required
+                minLength={6}
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="再次输入密码"
+              />
+            </div>
+          )}
+
+          {authMode === "register" && initialized && (
+            <div className="field">
+              <label>Bootstrap Secret（邀请密钥）</label>
+              <input
+                required
+                type="password"
+                value={bootstrapSecret}
+                onChange={(e) => setBootstrapSecret(e.target.value)}
+                placeholder="服务端 NEXUS_BOOTSTRAP_SECRET"
+              />
+            </div>
+          )}
+
+          <button className="auth-submit" type="submit" disabled={submittingAuth}>
+            {submittingAuth
+              ? "处理中..."
+              : !initialized
+                ? "创建管理员并进入后台"
+                : authMode === "login"
+                  ? "登录"
+                  : "注册并登录"}
+          </button>
+
+          {initialized && (
+            <div className="auth-switch">
+              {authMode === "login" ? (
+                <>
+                  还没有账号？
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      setAuthError("");
+                      setAuthMode("register");
+                    }}
+                  >
+                    注册新账号
+                  </button>
+                </>
+              ) : (
+                <>
+                  已有账号？
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      setAuthError("");
+                      setAuthMode("login");
+                    }}
+                  >
+                    返回登录
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="layout">
       <div className="topbar">
         <div className="brand">
           <h1>Nexus Console</h1>
           <span className={`pill ${overview ? "" : "offline"}`}>
-            ● {overview ? "服务运行中" : "未连接"}
+            ● {overview ? "服务运行中" : "加载中"}
           </span>
         </div>
 
         <div className="auth-bar">
-          <input
-            value={serverUrl}
-            onChange={(e) => setServerUrl(e.target.value)}
-            placeholder="http://127.0.0.1:8787"
-            style={{ width: 200 }}
-          />
-          <input
-            type="password"
-            value={secret}
-            onChange={(e) => setSecret(e.target.value)}
-            placeholder="Publish / Bootstrap Secret"
-            style={{ width: 180 }}
-          />
-          <button onClick={() => void loadAll()}>连接 / 刷新</button>
+          <span className="user-badge">👤 {currentUser.username}</span>
+          <button className="secondary" onClick={() => void loadAll()}>
+            刷新
+          </button>
+          <button className="danger" onClick={() => void handleLogout()}>
+            退出登录
+          </button>
         </div>
       </div>
 

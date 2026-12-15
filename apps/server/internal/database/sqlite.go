@@ -123,6 +123,22 @@ CREATE TABLE IF NOT EXISTS plugin_policies (
 	PRIMARY KEY (plugin_id, platform),
 	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
 );
+
+CREATE TABLE IF NOT EXISTS users (
+	id TEXT PRIMARY KEY,
+	username TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'admin',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
 `
 
 func Open(dbPath string) (*sql.DB, error) {
