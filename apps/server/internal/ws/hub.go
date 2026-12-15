@@ -81,6 +81,38 @@ func (h *Hub) Disconnect(deviceID string) {
 	}
 }
 
+// BroadcastExcept sends a typed JSON message to all online devices except excludeDeviceID.
+func (h *Hub) BroadcastExcept(excludeDeviceID, msgType string, payload any) {
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	raw, err := json.Marshal(Message{
+		Type:    msgType,
+		TS:      time.Now().UnixMilli(),
+		Payload: rawPayload,
+	})
+	if err != nil {
+		return
+	}
+
+	h.mu.RLock()
+	targets := make([]*client, 0, len(h.clients))
+	for id, c := range h.clients {
+		if id != excludeDeviceID {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range targets {
+		select {
+		case c.send <- raw:
+		default:
+		}
+	}
+}
+
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, device *auth.Device) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {

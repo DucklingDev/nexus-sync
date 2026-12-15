@@ -1,3 +1,5 @@
+export * from "./merge.js";
+
 /**
  * Cross-platform vault path normalization (always POSIX forward slashes, no leading slash).
  */
