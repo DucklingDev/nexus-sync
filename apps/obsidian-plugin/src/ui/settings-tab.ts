@@ -12,7 +12,7 @@ export class NexusSyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Nexus Sync (V0.2)" });
+    containerEl.createEl("h2", { text: "Nexus Sync (V0.3)" });
 
     new Setting(containerEl)
       .setName("Server URL")
@@ -98,6 +98,37 @@ export class NexusSyncSettingTab extends PluginSettingTab {
         toggle.setValue(this.plugin.settings.autoConnect).onChange(async (value) => {
           this.plugin.settings.autoConnect = value;
           await this.plugin.saveSettings();
+        })
+      );
+
+    containerEl.createEl("h3", { text: "私有插件仓库与分发" });
+
+    new Setting(containerEl)
+      .setName("自动同步私有插件")
+      .setDesc("连接或收到发布通知时自动校验签名并安装/更新插件")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.autoSyncPlugins).onChange(async (value) => {
+          this.plugin.settings.autoSyncPlugins = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("信任的发布者公钥 (Ed25519 Hex)")
+      .setDesc("填写后仅允许安装由该开发机私钥签名的插件包")
+      .addText((text) =>
+        text
+          .setPlaceholder("64 位 hex Ed25519 公钥（留空则仅验证包内签名自洽）")
+          .setValue(this.plugin.settings.trustedPublisherPublicKey)
+          .onChange(async (value) => {
+            this.plugin.settings.trustedPublisherPublicKey = value.trim();
+            await this.plugin.saveSettings();
+          })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("立即检查插件更新").onClick(async () => {
+          await this.plugin.reconcilePlugins();
+          new Notice("已完成插件分发检查");
         })
       );
   }

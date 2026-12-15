@@ -83,6 +83,46 @@ CREATE TABLE IF NOT EXISTS sync_events (
 
 CREATE INDEX IF NOT EXISTS idx_sync_events_vault_seq
 	ON sync_events(vault_id, seq);
+
+CREATE TABLE IF NOT EXISTS plugins (
+	plugin_id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	author TEXT NOT NULL DEFAULT '',
+	is_desktop_only INTEGER NOT NULL DEFAULT 0,
+	active_stable_version TEXT NOT NULL DEFAULT '',
+	active_dev_version TEXT NOT NULL DEFAULT '',
+	allow_downgrade INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_releases (
+	plugin_id TEXT NOT NULL,
+	version TEXT NOT NULL,
+	channel TEXT NOT NULL,
+	min_app_version TEXT NOT NULL DEFAULT '1.6.0',
+	is_desktop_only INTEGER NOT NULL DEFAULT 0,
+	main_js_sha256 TEXT NOT NULL,
+	manifest_sha256 TEXT NOT NULL,
+	styles_css_sha256 TEXT NOT NULL DEFAULT '',
+	signature_ed25519 TEXT NOT NULL,
+	public_key_ed25519 TEXT NOT NULL,
+	released_at TEXT NOT NULL,
+	PRIMARY KEY (plugin_id, version),
+	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_policies (
+	plugin_id TEXT NOT NULL,
+	platform TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	pinned_version TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL DEFAULT 'stable',
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (plugin_id, platform),
+	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
+);
 `
 
 func Open(dbPath string) (*sql.DB, error) {

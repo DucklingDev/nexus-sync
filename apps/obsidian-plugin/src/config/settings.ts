@@ -4,6 +4,8 @@ export interface NexusSyncSettings {
   deviceId: string;
   deviceToken: string;
   autoConnect: boolean;
+  autoSyncPlugins: boolean;
+  trustedPublisherPublicKey: string;
 }
 
 export const DEFAULT_SETTINGS: NexusSyncSettings = {
@@ -11,5 +13,7 @@ export const DEFAULT_SETTINGS: NexusSyncSettings = {
   deviceName: "My Obsidian Device",
   deviceId: "",
   deviceToken: "",
-  autoConnect: true
+  autoConnect: true,
+  autoSyncPlugins: true,
+  trustedPublisherPublicKey: ""
 };

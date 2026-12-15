@@ -2,6 +2,10 @@ import type { WSSyncChangePayload } from "@nexus/protocol";
 import { Notice, Plugin, TFile } from "obsidian";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
 import { detectDevicePlatform } from "./devices/platform";
+import {
+  PluginDistributionManager,
+  createObsidianPluginHost
+} from "./plugins/manager";
 import { IndexedDBSyncStateStore } from "./storage/sync-state-store";
 import { VaultFileSystem } from "./storage/vault-fs";
 import { SyncEngine } from "./sync/engine";
@@ -16,6 +20,7 @@ export default class NexusSyncPlugin extends Plugin {
   httpClient!: NexusHttpClient;
   wsClient!: NexusWSClient;
   syncEngine: SyncEngine | null = null;
+  pluginManager!: PluginDistributionManager;
 
   private statusBar: NexusStatusBar | null = null;
   private connectionState: ConnectionState = "disconnected";
@@ -31,6 +36,15 @@ export default class NexusSyncPlugin extends Plugin {
     );
 
     this.initSyncEngine();
+    this.pluginManager = new PluginDistributionManager({
+      platform: detectDevicePlatform(),
+      vaultFs: this.vaultFs,
+      transport: this.httpClient,
+      host: createObsidianPluginHost(this.app),
+      getTrustedPublicKey: () => this.settings.trustedPublisherPublicKey,
+      selfPluginId: this.manifest.id,
+      onNotice: (msg) => new Notice(msg, 6000)
+    });
 
     this.wsClient = new NexusWSClient({
       getServerUrl: () => this.settings.serverUrl,
@@ -43,12 +57,17 @@ export default class NexusSyncPlugin extends Plugin {
         this.statusBar?.update(state, onlineDevices);
         if (state === "connected") {
           void this.syncNow();
+          if (this.settings.autoSyncPlugins) {
+            void this.reconcilePlugins();
+          }
         }
       },
       onMessage: (msg) => {
         if (msg.type === "sync.change" && msg.payload) {
           const payload = msg.payload as WSSyncChangePayload;
           void this.syncEngine?.handleRealtimeEvent(payload.event);
+        } else if (msg.type === "plugin.update" && this.settings.autoSyncPlugins) {
+          void this.reconcilePlugins();
         }
       }
     });
@@ -71,6 +90,12 @@ export default class NexusSyncPlugin extends Plugin {
       id: "nexus-sync-now",
       name: "Sync vault now",
       callback: () => void this.syncNow()
+    });
+
+    this.addCommand({
+      id: "nexus-sync-plugins",
+      name: "Check and sync private plugins",
+      callback: () => void this.reconcilePlugins()
     });
 
     if (this.settings.autoConnect && this.settings.deviceToken) {
@@ -159,6 +184,15 @@ export default class NexusSyncPlugin extends Plugin {
       await this.syncEngine.syncAll();
     } catch (err) {
       console.error("[Nexus Sync] syncAll failed:", err);
+    }
+  }
+
+  async reconcilePlugins(): Promise<void> {
+    if (!this.settings.deviceToken) return;
+    try {
+      await this.pluginManager.reconcile();
+    } catch (err) {
+      console.error("[Nexus Sync] reconcilePlugins failed:", err);
     }
   }
 
