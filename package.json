@@ -4,12 +4,13 @@
   "version": "0.1.0",
   "workspaces": [
     "packages/*",
-    "apps/obsidian-plugin"
+    "apps/obsidian-plugin",
+    "apps/cli"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@nexus/protocol && npm run build --workspace=@nexus/shared && npm run build --workspace=@nexus/obsidian-plugin",
+    "build": "npm run build --workspace=@nexus/protocol && npm run build --workspace=@nexus/shared && npm run build --workspace=@nexus/sdk && npm run build --workspace=@nexus/obsidian-plugin && npm run build --workspace=@nexus/cli",
     "dev:plugin": "npm run dev --workspace=@nexus/obsidian-plugin",
-    "typecheck": "npm run typecheck --workspace=@nexus/protocol && npm run typecheck --workspace=@nexus/shared && npm run typecheck --workspace=@nexus/obsidian-plugin",
+    "typecheck": "npm run typecheck --workspace=@nexus/protocol && npm run typecheck --workspace=@nexus/shared && npm run typecheck --workspace=@nexus/sdk && npm run typecheck --workspace=@nexus/obsidian-plugin && npm run typecheck --workspace=@nexus/cli",
     "test": "vitest run"
   },
   "devDependencies": {

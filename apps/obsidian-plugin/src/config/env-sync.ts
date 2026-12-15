@@ -73,6 +73,11 @@ export class EnvSyncMapper {
       return cfg.syncCoreSettings ? "global" : "device-only";
     }
 
+    // Structured data written by downstream plugins via Nexus SDK (nexus.storage)
+    if (p.startsWith(".obsidian/nexus-data/") && p.endsWith(".json")) {
+      return "global";
+    }
+
     // Plugin data.json configs (code binaries are managed by V0.3 Registry, not file sync)
     const pluginDataMatch = p.match(/^\.obsidian\/plugins\/([^/]+)\/data\.json$/);
     if (pluginDataMatch) {
