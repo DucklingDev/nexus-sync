@@ -16,6 +16,7 @@ var (
 	ErrInvalidBootstrapSecret = errors.New("invalid bootstrap secret")
 	ErrUnauthorized           = errors.New("unauthorized device token")
 	ErrInvalidPlatform        = errors.New("unsupported device platform")
+	ErrWeakBootstrapSecret    = errors.New("bootstrap secret must be at least 6 characters")
 )
 
 type Device struct {
@@ -52,8 +53,40 @@ func NewService(db *sql.DB, bootstrapSecret string) *Service {
 	}
 }
 
+func (s *Service) GetBootstrapSecret(ctx context.Context) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = 'bootstrap_secret'`).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.bootstrapSecret, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if val == "" {
+		return s.bootstrapSecret, nil
+	}
+	return val, nil
+}
+
+func (s *Service) SetBootstrapSecret(ctx context.Context, newSecret string) error {
+	if len(newSecret) < 6 {
+		return ErrWeakBootstrapSecret
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO system_settings (key, value, updated_at)
+		VALUES ('bootstrap_secret', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, newSecret, now)
+	return err
+}
+
 func (s *Service) RegisterDevice(ctx context.Context, input RegisterInput) (*RegisterResult, error) {
-	if subtle.ConstantTimeCompare([]byte(input.BootstrapSecret), []byte(s.bootstrapSecret)) != 1 {
+	expectedSecret, err := s.GetBootstrapSecret(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare([]byte(input.BootstrapSecret), []byte(expectedSecret)) != 1 {
 		return nil, ErrInvalidBootstrapSecret
 	}
 	if !isValidPlatform(input.Platform) {

@@ -139,6 +139,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	created_at TEXT NOT NULL,
 	FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS system_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 
 func Open(dbPath string) (*sql.DB, error) {

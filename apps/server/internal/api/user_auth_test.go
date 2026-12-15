@@ -80,6 +80,31 @@ func TestConsoleUserRegisterLoginAndLogout(t *testing.T) {
 	}
 	_ = ovResp.Body.Close()
 
+	// 5b. Admin updates Bootstrap Secret dynamically via /api/v1/admin/settings
+	updateBody, _ := json.Marshal(map[string]string{"bootstrapSecret": "rotated-secret-999"})
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/v1/admin/settings", bytes.NewReader(updateBody))
+	putReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT admin/settings failed: err=%v status=%v", err, putResp.StatusCode)
+	}
+	_ = putResp.Body.Close()
+
+	// Old secret now fails device registration (401), new secret succeeds (201)
+	oldDevBody, _ := json.Marshal(auth.RegisterInput{BootstrapSecret: "test-secret", DeviceName: "Old", Platform: "macos"})
+	oldDevResp, _ := http.Post(srv.URL+"/api/v1/devices/register", "application/json", bytes.NewReader(oldDevBody))
+	_ = oldDevResp.Body.Close()
+	if oldDevResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with old bootstrap secret, got %d", oldDevResp.StatusCode)
+	}
+
+	newDevBody, _ := json.Marshal(auth.RegisterInput{BootstrapSecret: "rotated-secret-999", DeviceName: "NewPhone", Platform: "ios"})
+	newDevResp, _ := http.Post(srv.URL+"/api/v1/devices/register", "application/json", bytes.NewReader(newDevBody))
+	_ = newDevResp.Body.Close()
+	if newDevResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with rotated bootstrap secret, got %d", newDevResp.StatusCode)
+	}
+
 	// 6. Logout revokes session -> subsequent overview returns 401
 	loReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/auth/logout", nil)
 	loReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
