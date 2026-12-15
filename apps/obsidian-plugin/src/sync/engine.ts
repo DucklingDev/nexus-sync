@@ -19,6 +19,7 @@ export interface SyncEngineOptions {
   store: SyncStateStore;
   transport: SyncTransport;
   envMapper?: EnvSyncMapper;
+  isE2EEEnabled?: () => boolean;
   excludePrefixes?: string[];
   bulkDeleteThreshold?: number;
   onConflict?: (path: string, conflictCopyPath: string) => void;
@@ -422,9 +423,11 @@ export class SyncEngine {
 
     // Download & verify blob integrity
     const remoteBytes = await this.opts.transport.getBlob(this.opts.vaultId, event.sha256);
-    const actualSha = await sha256Hex(remoteBytes);
-    if (actualSha !== event.sha256) {
-      throw new Error(`Blob integrity check failed for ${localPath}`);
+    if (!this.opts.isE2EEEnabled?.()) {
+      const actualSha = await sha256Hex(remoteBytes);
+      if (actualSha !== event.sha256) {
+        throw new Error(`Blob integrity check failed for ${localPath}`);
+      }
     }
 
     // Check if local file has unpushed edits before overwriting

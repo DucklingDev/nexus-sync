@@ -1,4 +1,5 @@
 export * from "./crypto.js";
+export * from "./e2ee.js";
 export * from "./merge.js";
 
 /**

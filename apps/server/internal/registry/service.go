@@ -85,6 +85,41 @@ func (s *Service) Blobs() *storage.BlobStore {
 	return s.blobs
 }
 
+type PluginSummary struct {
+	PluginID            string `json:"pluginId"`
+	Name                string `json:"name"`
+	Description         string `json:"description"`
+	Author              string `json:"author"`
+	IsDesktopOnly       bool   `json:"isDesktopOnly"`
+	ActiveStableVersion string `json:"activeStableVersion"`
+	ActiveDevVersion    string `json:"activeDevVersion"`
+	UpdatedAt           string `json:"updatedAt"`
+}
+
+func (s *Service) ListPlugins(ctx context.Context) ([]PluginSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT plugin_id, name, description, author, is_desktop_only, active_stable_version, active_dev_version, updated_at
+		FROM plugins
+		ORDER BY plugin_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]PluginSummary, 0)
+	for rows.Next() {
+		var p PluginSummary
+		var desktopInt int
+		if err := rows.Scan(&p.PluginID, &p.Name, &p.Description, &p.Author, &desktopInt, &p.ActiveStableVersion, &p.ActiveDevVersion, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.IsDesktopOnly = desktopInt != 0
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) Publish(ctx context.Context, input PublishInput) (*ReleaseMeta, error) {
 	if !isValidPluginID(input.PluginID) {
 		return nil, ErrInvalidPluginID
