@@ -28,6 +28,61 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);
+
+CREATE TABLE IF NOT EXISTS files (
+	file_id TEXT PRIMARY KEY,
+	vault_id TEXT NOT NULL,
+	path TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	sha256 TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	updated_by_device_id TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY (vault_id) REFERENCES vaults(id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_active_path
+	ON files(vault_id, path) WHERE deleted = 0;
+
+CREATE INDEX IF NOT EXISTS idx_files_vault ON files(vault_id);
+
+CREATE TABLE IF NOT EXISTS file_versions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	vault_id TEXT NOT NULL,
+	file_id TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	path TEXT NOT NULL,
+	sha256 TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	device_id TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_versions_lookup
+	ON file_versions(vault_id, file_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS sync_events (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	vault_id TEXT NOT NULL,
+	file_id TEXT NOT NULL,
+	action TEXT NOT NULL,
+	path TEXT NOT NULL,
+	old_path TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL,
+	sha256 TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	mtime INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	device_id TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_events_vault_seq
+	ON sync_events(vault_id, seq);
 `
 
 func Open(dbPath string) (*sql.DB, error) {

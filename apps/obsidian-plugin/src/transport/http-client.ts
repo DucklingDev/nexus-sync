@@ -1,12 +1,27 @@
 import type {
   DeviceInfo,
   HealthResponse,
+  PushConflictResponse,
+  PushFileRequest,
+  PushFileResponse,
   RegisterDeviceRequest,
-  RegisterDeviceResponse
+  RegisterDeviceResponse,
+  SyncChangesResponse
 } from "@nexus/protocol";
 import { requestUrl } from "obsidian";
 
-export class NexusHttpClient {
+export type PushOutcome =
+  | { ok: true; result: PushFileResponse }
+  | { ok: false; conflict: PushConflictResponse };
+
+export interface SyncTransport {
+  putBlob(vaultId: string, sha256: string, data: ArrayBuffer): Promise<void>;
+  getBlob(vaultId: string, sha256: string): Promise<ArrayBuffer>;
+  pushFile(vaultId: string, payload: PushFileRequest): Promise<PushOutcome>;
+  listChanges(vaultId: string, sinceSeq: number): Promise<SyncChangesResponse>;
+}
+
+export class NexusHttpClient implements SyncTransport {
   constructor(
     private readonly getBaseUrl: () => string,
     private readonly getToken: () => string
@@ -15,6 +30,10 @@ export class NexusHttpClient {
   private buildUrl(path: string): string {
     const base = this.getBaseUrl().replace(/\/+$/, "");
     return `${base}${path}`;
+  }
+
+  private authHeaders(): Record<string, string> {
+    return { Authorization: `Bearer ${this.getToken()}` };
   }
 
   async health(): Promise<HealthResponse> {
@@ -39,11 +58,68 @@ export class NexusHttpClient {
     const res = await requestUrl({
       url: this.buildUrl("/api/v1/devices"),
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${this.getToken()}`
-      }
+      headers: this.authHeaders()
     });
     const body = res.json as { devices: DeviceInfo[] };
     return body.devices ?? [];
+  }
+
+  async putBlob(vaultId: string, sha256: string, data: ArrayBuffer): Promise<void> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(sha256)}`),
+      method: "PUT",
+      headers: {
+        ...this.authHeaders(),
+        "Content-Type": "application/octet-stream"
+      },
+      body: data,
+      throw: false
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`putBlob failed (${res.status}): ${res.text}`);
+    }
+  }
+
+  async getBlob(vaultId: string, sha256: string): Promise<ArrayBuffer> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(sha256)}`),
+      method: "GET",
+      headers: this.authHeaders(),
+      throw: false
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`getBlob failed (${res.status}): ${res.text}`);
+    }
+    return res.arrayBuffer;
+  }
+
+  async pushFile(vaultId: string, payload: PushFileRequest): Promise<PushOutcome> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/files/push`),
+      method: "POST",
+      headers: {
+        ...this.authHeaders(),
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload),
+      throw: false
+    });
+
+    if (res.status === 409) {
+      return { ok: false, conflict: res.json as PushConflictResponse };
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`pushFile failed (${res.status}): ${res.text}`);
+    }
+    return { ok: true, result: res.json as PushFileResponse };
+  }
+
+  async listChanges(vaultId: string, sinceSeq: number): Promise<SyncChangesResponse> {
+    const res = await requestUrl({
+      url: this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/changes?since=${sinceSeq}`),
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    return res.json as SyncChangesResponse;
   }
 }

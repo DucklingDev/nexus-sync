@@ -14,6 +14,8 @@ import (
 	"github.com/nexus-sync/nexus/apps/server/internal/api"
 	"github.com/nexus-sync/nexus/apps/server/internal/auth"
 	"github.com/nexus-sync/nexus/apps/server/internal/database"
+	"github.com/nexus-sync/nexus/apps/server/internal/storage"
+	syncsvc "github.com/nexus-sync/nexus/apps/server/internal/sync"
 	"github.com/nexus-sync/nexus/apps/server/internal/ws"
 )
 
@@ -28,9 +30,15 @@ func main() {
 	}
 	defer db.Close()
 
+	blobs, err := storage.NewBlobStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		log.Fatalf("init blob store: %v", err)
+	}
+
 	authSvc := auth.NewService(db, bootstrapSecret)
+	syncService := syncsvc.NewService(db, blobs)
 	hub := ws.NewHub(authSvc)
-	handler := api.NewServer(authSvc, hub)
+	handler := api.NewServer(authSvc, syncService, hub)
 
 	srv := &http.Server{
 		Addr:              addr,
