@@ -12,7 +12,7 @@ export class NexusSyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Nexus Sync (V0.4)" });
+    containerEl.createEl("h2", { text: "Nexus Sync (V0.5)" });
 
     new Setting(containerEl)
       .setName("Server URL")

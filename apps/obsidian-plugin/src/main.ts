@@ -1,4 +1,5 @@
 import type { WSSyncChangePayload } from "@nexus/protocol";
+import type { NexusSDK } from "@nexus/sdk";
 import { Notice, Plugin, TFile } from "obsidian";
 import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "./config/env-sync";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
@@ -8,6 +9,7 @@ import {
   createObsidianPluginHost
 } from "./plugins/manager";
 import { type FullRestoreReport, FullVaultRecovery } from "./recovery/restore";
+import { createNexusRuntime } from "./sdk/runtime";
 import { IndexedDBSyncStateStore, type SyncStateStore } from "./storage/sync-state-store";
 import { VaultFileSystem } from "./storage/vault-fs";
 import { SyncEngine } from "./sync/engine";
@@ -25,6 +27,7 @@ export default class NexusSyncPlugin extends Plugin {
   syncEngine: SyncEngine | null = null;
   pluginManager!: PluginDistributionManager;
   vaultRecovery: FullVaultRecovery | null = null;
+  sdk!: NexusSDK;
 
   private statusBar: NexusStatusBar | null = null;
   private connectionState: ConnectionState = "disconnected";
@@ -49,6 +52,32 @@ export default class NexusSyncPlugin extends Plugin {
       onNotice: (msg) => new Notice(msg, 6000)
     });
     this.initSyncEngine();
+
+    // Expose unified Nexus SDK to all downstream plugins (Trading, English, AI, Dashboard, etc.)
+    this.sdk = createNexusRuntime({
+      version: this.manifest.version,
+      platform: detectDevicePlatform(),
+      vaultFs: this.vaultFs,
+      getDeviceId: () => this.settings.deviceId,
+      getDeviceName: () => this.settings.deviceName,
+      isAuthenticated: () => Boolean(this.settings.deviceToken),
+      listDevices: () => this.httpClient.listDevices(),
+      syncNow: () => this.syncNow(),
+      getConnectionState: () => this.connectionState,
+      onStorageWrite: async (path) => {
+        if (this.syncEngine) {
+          await this.syncEngine.enqueueUpsert(path);
+          this.scheduleFlush();
+        }
+      },
+      onStorageDelete: async (path) => {
+        if (this.syncEngine) {
+          await this.syncEngine.enqueueDelete(path);
+          this.scheduleFlush();
+        }
+      }
+    });
+    window.__NEXUS_SDK__ = this.sdk;
 
     this.wsClient = new NexusWSClient({
       getServerUrl: () => this.settings.serverUrl,
@@ -116,6 +145,9 @@ export default class NexusSyncPlugin extends Plugin {
   onunload(): void {
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
+    }
+    if (window.__NEXUS_SDK__ === this.sdk) {
+      delete window.__NEXUS_SDK__;
     }
     this.wsClient?.disconnect();
   }
@@ -249,6 +281,32 @@ export default class NexusSyncPlugin extends Plugin {
     this.settings.deviceToken = res.token;
     await this.saveSettings();
     this.initSyncEngine();
+
+    // Expose unified Nexus SDK to all downstream plugins (Trading, English, AI, Dashboard, etc.)
+    this.sdk = createNexusRuntime({
+      version: this.manifest.version,
+      platform: detectDevicePlatform(),
+      vaultFs: this.vaultFs,
+      getDeviceId: () => this.settings.deviceId,
+      getDeviceName: () => this.settings.deviceName,
+      isAuthenticated: () => Boolean(this.settings.deviceToken),
+      listDevices: () => this.httpClient.listDevices(),
+      syncNow: () => this.syncNow(),
+      getConnectionState: () => this.connectionState,
+      onStorageWrite: async (path) => {
+        if (this.syncEngine) {
+          await this.syncEngine.enqueueUpsert(path);
+          this.scheduleFlush();
+        }
+      },
+      onStorageDelete: async (path) => {
+        if (this.syncEngine) {
+          await this.syncEngine.enqueueDelete(path);
+          this.scheduleFlush();
+        }
+      }
+    });
+    window.__NEXUS_SDK__ = this.sdk;
     this.reconnect();
   }
 
