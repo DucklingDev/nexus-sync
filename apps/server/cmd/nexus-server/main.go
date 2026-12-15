@@ -13,6 +13,7 @@ import (
 
 	"github.com/nexus-sync/nexus/apps/server/internal/api"
 	"github.com/nexus-sync/nexus/apps/server/internal/auth"
+	"github.com/nexus-sync/nexus/apps/server/internal/backup"
 	"github.com/nexus-sync/nexus/apps/server/internal/database"
 	"github.com/nexus-sync/nexus/apps/server/internal/registry"
 	"github.com/nexus-sync/nexus/apps/server/internal/storage"
@@ -25,6 +26,7 @@ func main() {
 	dataDir := envOr("NEXUS_DATA_DIR", "./data")
 	bootstrapSecret := envOr("NEXUS_BOOTSTRAP_SECRET", "dev-bootstrap-secret")
 	publishSecret := envOr("NEXUS_PUBLISH_SECRET", bootstrapSecret)
+	consoleDir := envOr("NEXUS_CONSOLE_DIR", "../console/dist")
 
 	db, err := database.Open(filepath.Join(dataDir, "nexus.db"))
 	if err != nil {
@@ -40,8 +42,12 @@ func main() {
 	authSvc := auth.NewService(db, bootstrapSecret)
 	syncService := syncsvc.NewService(db, blobs)
 	registrySvc := registry.NewService(db, blobs)
+	backupSvc, err := backup.NewService(filepath.Join(dataDir, "backups"), syncService)
+	if err != nil {
+		log.Fatalf("init backup service: %v", err)
+	}
 	hub := ws.NewHub(authSvc)
-	handler := api.NewServer(authSvc, syncService, registrySvc, publishSecret, hub)
+	handler := api.NewServer(authSvc, syncService, registrySvc, backupSvc, publishSecret, consoleDir, hub)
 
 	srv := &http.Server{
 		Addr:              addr,

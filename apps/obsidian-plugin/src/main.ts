@@ -10,6 +10,7 @@ import {
 } from "./plugins/manager";
 import { type FullRestoreReport, FullVaultRecovery } from "./recovery/restore";
 import { createNexusRuntime } from "./sdk/runtime";
+import { E2EESyncTransport } from "./security/e2ee-transport";
 import { IndexedDBSyncStateStore, type SyncStateStore } from "./storage/sync-state-store";
 import { VaultFileSystem } from "./storage/vault-fs";
 import { SyncEngine } from "./sync/engine";
@@ -162,14 +163,19 @@ export default class NexusSyncPlugin extends Plugin {
     const platform = detectDevicePlatform();
     const envMapper = new EnvSyncMapper(platform, () => this.settings.envSync, this.manifest.id);
     this.syncStore = new IndexedDBSyncStateStore(`nexus-sync-${vaultId}`);
+    const syncTransport = new E2EESyncTransport(
+      this.httpClient,
+      () => this.settings.e2eePassphrase
+    );
     this.syncEngine = new SyncEngine({
       vaultId,
       deviceId: this.settings.deviceId,
       deviceName: this.settings.deviceName || "Obsidian Device",
       vaultFs: this.vaultFs,
       store: this.syncStore,
-      transport: this.httpClient,
+      transport: syncTransport,
       envMapper,
+      isE2EEEnabled: () => Boolean(this.settings.e2eePassphrase.trim()),
       onConflict: (origPath, conflictPath) => {
         new Notice(`Nexus Sync 冲突：已保留远程版本 ${origPath}，本地副本已保存为 ${conflictPath}`, 10_000);
       },

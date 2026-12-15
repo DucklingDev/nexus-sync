@@ -6,34 +6,49 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nexus-sync/nexus/apps/server/internal/auth"
+	"github.com/nexus-sync/nexus/apps/server/internal/backup"
 	"github.com/nexus-sync/nexus/apps/server/internal/registry"
 	"github.com/nexus-sync/nexus/apps/server/internal/storage"
 	syncsvc "github.com/nexus-sync/nexus/apps/server/internal/sync"
 	"github.com/nexus-sync/nexus/apps/server/internal/ws"
 )
 
-const maxBlobSizeBytes = 100 << 20 // 100 MiB per blob upload in V0.2
+const maxBlobSizeBytes = 100 << 20 // 100 MiB per blob upload
 
 type Server struct {
 	authSvc       *auth.Service
 	syncSvc       *syncsvc.Service
 	registrySvc   *registry.Service
+	backupSvc     *backup.Service
 	publishSecret string
+	consoleDir    string
 	hub           *ws.Hub
 	mux           *http.ServeMux
 }
 
-func NewServer(authSvc *auth.Service, syncSvc *syncsvc.Service, registrySvc *registry.Service, publishSecret string, hub *ws.Hub) *Server {
+func NewServer(
+	authSvc *auth.Service,
+	syncSvc *syncsvc.Service,
+	registrySvc *registry.Service,
+	backupSvc *backup.Service,
+	publishSecret string,
+	consoleDir string,
+	hub *ws.Hub,
+) *Server {
 	s := &Server{
 		authSvc:       authSvc,
 		syncSvc:       syncSvc,
 		registrySvc:   registrySvc,
+		backupSvc:     backupSvc,
 		publishSecret: publishSecret,
+		consoleDir:    consoleDir,
 		hub:           hub,
 		mux:           http.NewServeMux(),
 	}
@@ -71,6 +86,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/policy", s.handleSetPluginPolicy)
 	s.mux.HandleFunc("GET /api/v1/registry/desired", s.handleDesiredPlugins)
 	s.mux.HandleFunc("GET /api/v1/registry/blobs/{sha256}", s.handleGetRegistryBlob)
+
+	// V1.0 Admin, Version History, Restore & Backup endpoints
+	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
+	s.mux.HandleFunc("GET /api/v1/admin/plugins", s.handleAdminPlugins)
+	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files", s.handleListFiles)
+	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/{fileId}/versions", s.handleListFileVersions)
+	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/{fileId}/restore", s.handleRestoreFileVersion)
+	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/backup", s.handleCreateBackup)
+	s.mux.HandleFunc("GET /api/v1/backups", s.handleListBackups)
+
+	// Serve Nexus Console web UI if built console directory exists
+	if s.consoleDir != "" {
+		s.mux.Handle("/", s.consoleFileHandler())
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +133,7 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.authenticateRequest(r); err != nil {
+	if !s.authorizeAdminOrDevice(r) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -120,7 +149,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.authenticateRequest(r); err != nil {
+	if !s.authorizeAdminOrDevice(r) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -387,6 +416,192 @@ func (s *Server) handleGetRegistryBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-SHA256", sha)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) authorizeAdminOrDevice(r *http.Request) bool {
+	if s.authorizePublisher(r) {
+		return true
+	}
+	_, err := s.authenticateRequest(r)
+	return err == nil
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	ctx := r.Context()
+	vaults, err := s.syncSvc.ListVaults(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list vaults")
+		return
+	}
+	devices, err := s.authSvc.ListDevices(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list devices")
+		return
+	}
+	onlineCount := 0
+	for i := range devices {
+		devices[i].Online = s.hub.IsOnline(devices[i].ID)
+		if devices[i].Online {
+			onlineCount++
+		}
+	}
+	plugins, err := s.registrySvc.ListPlugins(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list plugins")
+		return
+	}
+	activity, err := s.syncSvc.RecentActivity(ctx, 20)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list activity")
+		return
+	}
+	totalFiles := 0
+	for _, v := range vaults {
+		totalFiles += v.FileCount
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "running",
+		"vaults":         vaults,
+		"totalFiles":     totalFiles,
+		"devices":        devices,
+		"onlineDevices":  onlineCount,
+		"pluginCount":    len(plugins),
+		"storageBytes":   s.syncSvc.Blobs().TotalBytes(),
+		"recentActivity": activity,
+		"serverTime":     time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleAdminPlugins(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	plugins, err := s.registrySvc.ListPlugins(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list plugins")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plugins": plugins})
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	files, err := s.syncSvc.ListActiveFiles(r.Context(), vaultID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list files")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vaultId": vaultID, "files": files})
+}
+
+func (s *Server) handleListFileVersions(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	fileID := r.PathValue("fileId")
+	versions, err := s.syncSvc.ListFileVersions(r.Context(), vaultID, fileID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list file versions")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"fileId": fileID, "versions": versions})
+}
+
+func (s *Server) handleRestoreFileVersion(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	fileID := r.PathValue("fileId")
+	var req struct {
+		Version int64 `json:"version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Version <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid target version")
+		return
+	}
+
+	res, err := s.syncSvc.RestoreFileVersion(r.Context(), vaultID, fileID, req.Version, "nexus-console")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if res.Event.Seq > 0 {
+		s.hub.BroadcastExcept("", "sync.change", map[string]any{
+			"vaultId": vaultID,
+			"event":   res.Event,
+		})
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.backupSvc == nil {
+		writeError(w, http.StatusNotImplemented, "backup service disabled")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	info, err := s.backupSvc.CreateVaultSnapshot(r.Context(), vaultID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, info)
+}
+
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.backupSvc == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"backups": []any{}})
+		return
+	}
+	list, err := s.backupSvc.ListBackups()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backups": list})
+}
+
+func (s *Server) consoleFileHandler() http.Handler {
+	fs := http.FileServer(http.Dir(s.consoleDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
+		target := filepath.Join(s.consoleDir, filepath.Clean(r.URL.Path))
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		indexFile := filepath.Join(s.consoleDir, "index.html")
+		if _, err := os.Stat(indexFile); err == nil {
+			http.ServeFile(w, r, indexFile)
+			return
+		}
+		http.NotFound(w, r)
+	})
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (*auth.Device, error) {

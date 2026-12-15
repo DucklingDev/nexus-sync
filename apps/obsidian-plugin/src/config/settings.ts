@@ -8,6 +8,7 @@ export interface NexusSyncSettings {
   autoConnect: boolean;
   autoSyncPlugins: boolean;
   trustedPublisherPublicKey: string;
+  e2eePassphrase: string;
   envSync: EnvSyncConfig;
 }
 
@@ -19,5 +20,6 @@ export const DEFAULT_SETTINGS: NexusSyncSettings = {
   autoConnect: true,
   autoSyncPlugins: true,
   trustedPublisherPublicKey: "",
+  e2eePassphrase: "",
   envSync: { ...DEFAULT_ENV_SYNC_CONFIG }
 };

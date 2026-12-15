@@ -319,6 +319,154 @@ func (s *Service) ListChanges(ctx context.Context, vaultID string, sinceSeq int6
 	}, nil
 }
 
+type VaultSummary struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	FileCount int    `json:"fileCount"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type FileVersionRecord struct {
+	Version   int64  `json:"version"`
+	Path      string `json:"path"`
+	SHA256    string `json:"sha256"`
+	Size      int64  `json:"size"`
+	Mtime     int64  `json:"mtime"`
+	Deleted   bool   `json:"deleted"`
+	DeviceID  string `json:"deviceId"`
+	CreatedAt string `json:"createdAt"`
+}
+
+func (s *Service) ListVaults(ctx context.Context) ([]VaultSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT v.id, v.name, v.created_at,
+		       (SELECT COUNT(*) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0) AS file_count
+		FROM vaults v
+		ORDER BY v.created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]VaultSummary, 0)
+	for rows.Next() {
+		var v VaultSummary
+		if err := rows.Scan(&v.ID, &v.Name, &v.CreatedAt, &v.FileCount); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) ListActiveFiles(ctx context.Context, vaultID string) ([]FileRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT file_id, vault_id, path, version, sha256, size, mtime, deleted, updated_by_device_id, updated_at
+		FROM files
+		WHERE vault_id = ? AND deleted = 0
+		ORDER BY path ASC
+	`, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]FileRecord, 0)
+	for rows.Next() {
+		var f FileRecord
+		var deletedInt int
+		if err := rows.Scan(&f.FileID, &f.VaultID, &f.Path, &f.Version, &f.SHA256, &f.Size, &f.Mtime, &deletedInt, &f.UpdatedByDeviceID, &f.UpdatedAt); err != nil {
+			return nil, err
+		}
+		f.Deleted = deletedInt != 0
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) ListFileVersions(ctx context.Context, vaultID, fileID string) ([]FileVersionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT version, path, sha256, size, mtime, deleted, device_id, created_at
+		FROM file_versions
+		WHERE vault_id = ? AND file_id = ?
+		ORDER BY version DESC
+	`, vaultID, fileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]FileVersionRecord, 0)
+	for rows.Next() {
+		var v FileVersionRecord
+		var deletedInt int
+		if err := rows.Scan(&v.Version, &v.Path, &v.SHA256, &v.Size, &v.Mtime, &deletedInt, &v.DeviceID, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		v.Deleted = deletedInt != 0
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) RestoreFileVersion(ctx context.Context, vaultID, fileID string, targetVersion int64, actorDeviceID string) (*PushResult, error) {
+	var target FileVersionRecord
+	var deletedInt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT version, path, sha256, size, mtime, deleted, device_id, created_at
+		FROM file_versions
+		WHERE vault_id = ? AND file_id = ? AND version = ?
+	`, vaultID, fileID, targetVersion).Scan(&target.Version, &target.Path, &target.SHA256, &target.Size, &target.Mtime, &deletedInt, &target.DeviceID, &target.CreatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("target version not found: %w", err)
+	}
+	target.Deleted = deletedInt != 0
+
+	var currentVersion int64
+	if err := s.db.QueryRowContext(ctx, `SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, vaultID, fileID).Scan(&currentVersion); err != nil {
+		return nil, fmt.Errorf("file not found: %w", err)
+	}
+
+	return s.PushFile(ctx, vaultID, actorDeviceID, PushInput{
+		FileID:      fileID,
+		Path:        target.Path,
+		BaseVersion: currentVersion,
+		SHA256:      target.SHA256,
+		Size:        target.Size,
+		Mtime:       time.Now().UnixMilli(),
+		Deleted:     target.Deleted,
+	})
+}
+
+func (s *Service) RecentActivity(ctx context.Context, limit int) ([]ChangeEvent, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, vault_id, file_id, action, path, old_path, version, sha256, size, mtime, deleted, device_id, created_at
+		FROM sync_events
+		ORDER BY seq DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ChangeEvent, 0)
+	for rows.Next() {
+		var e ChangeEvent
+		var deletedInt int
+		if err := rows.Scan(&e.Seq, &e.VaultID, &e.FileID, &e.Action, &e.Path, &e.OldPath, &e.Version, &e.SHA256, &e.Size, &e.Mtime, &deletedInt, &e.DeviceID, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		e.Deleted = deletedInt != 0
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func findExistingFile(ctx context.Context, tx *sql.Tx, vaultID, fileID, path string) (*FileRecord, error) {
 	if fileID != "" {
 		f, err := findByFileID(ctx, tx, vaultID, fileID)

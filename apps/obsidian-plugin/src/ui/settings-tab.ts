@@ -12,7 +12,7 @@ export class NexusSyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Nexus Sync (V0.5)" });
+    containerEl.createEl("h2", { text: "Nexus Sync (V1.0)" });
 
     new Setting(containerEl)
       .setName("Server URL")
@@ -193,5 +193,21 @@ export class NexusSyncSettingTab extends PluginSettingTab {
             await this.plugin.restoreCompleteEnvironment();
           })
       );
+
+    containerEl.createEl("h3", { text: "端到端加密 (AES-256-GCM)" });
+
+    new Setting(containerEl)
+      .setName("仓库加密口令 (E2EE Passphrase)")
+      .setDesc("留空表示不加密；填写后所有笔记和附件均在本地通过 AES-256-GCM 加密后上传，服务端零明文（所有设备需保持一致）")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("留空或输入强口令")
+          .setValue(this.plugin.settings.e2eePassphrase)
+          .onChange(async (value) => {
+            this.plugin.settings.e2eePassphrase = value;
+            await this.plugin.saveSettings();
+          });
+      });
   }
 }

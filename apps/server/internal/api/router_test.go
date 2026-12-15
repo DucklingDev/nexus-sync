@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/nexus-sync/nexus/apps/server/internal/auth"
+	"github.com/nexus-sync/nexus/apps/server/internal/backup"
 	"github.com/nexus-sync/nexus/apps/server/internal/database"
 	"github.com/nexus-sync/nexus/apps/server/internal/registry"
 	"github.com/nexus-sync/nexus/apps/server/internal/storage"
@@ -37,8 +38,12 @@ func newTestServer(t *testing.T) (*httptest.Server, *auth.Service) {
 	authSvc := auth.NewService(db, "test-secret")
 	syncService := syncsvc.NewService(db, blobs)
 	registrySvc := registry.NewService(db, blobs)
+	backupSvc, err := backup.NewService(t.TempDir(), syncService)
+	if err != nil {
+		t.Fatalf("init backup service: %v", err)
+	}
 	hub := ws.NewHub(authSvc)
-	srv := httptest.NewServer(NewServer(authSvc, syncService, registrySvc, "publish-secret", hub))
+	srv := httptest.NewServer(NewServer(authSvc, syncService, registrySvc, backupSvc, "publish-secret", "", hub))
 	t.Cleanup(srv.Close)
 	return srv, authSvc
 }
