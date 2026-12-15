@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+apps/obsidian-plugin/main.js
+apps/server/bin/
+
+# Local data & SQLite
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Logs & OS
+*.log
+.DS_Store
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/

@@ -1,0 +1,18 @@
+{
+  "name": "@nexus/obsidian-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@nexus/protocol": "0.1.0",
+    "@nexus/shared": "0.1.0"
+  },
+  "devDependencies": {
+    "obsidian": "^1.7.7"
+  }
+}

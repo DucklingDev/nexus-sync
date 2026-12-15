@@ -1,0 +1,20 @@
+{
+  "name": "@nexus/monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/obsidian-plugin"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@nexus/protocol && npm run build --workspace=@nexus/shared && npm run build --workspace=@nexus/obsidian-plugin",
+    "dev:plugin": "npm run dev --workspace=@nexus/obsidian-plugin",
+    "typecheck": "npm run typecheck --workspace=@nexus/protocol && npm run typecheck --workspace=@nexus/shared && npm run typecheck --workspace=@nexus/obsidian-plugin",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

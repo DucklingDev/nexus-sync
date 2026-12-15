@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/nexus-sync/nexus/apps/server/internal/api"
+	"github.com/nexus-sync/nexus/apps/server/internal/auth"
+	"github.com/nexus-sync/nexus/apps/server/internal/database"
+	"github.com/nexus-sync/nexus/apps/server/internal/ws"
+)
+
+func main() {
+	addr := envOr("NEXUS_ADDR", ":8787")
+	dataDir := envOr("NEXUS_DATA_DIR", "./data")
+	bootstrapSecret := envOr("NEXUS_BOOTSTRAP_SECRET", "dev-bootstrap-secret")
+
+	db, err := database.Open(filepath.Join(dataDir, "nexus.db"))
+	if err != nil {
+		log.Fatalf("init database: %v", err)
+	}
+	defer db.Close()
+
+	authSvc := auth.NewService(db, bootstrapSecret)
+	hub := ws.NewHub(authSvc)
+	handler := api.NewServer(authSvc, hub)
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("Nexus Server listening on %s (dataDir=%s)", addr, dataDir)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	log.Println("Shutting down Nexus Server...")
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("graceful shutdown error: %v", err)
+	}
+}
+
+func envOr(key, fallback string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
+	}
+	return fallback
+}
