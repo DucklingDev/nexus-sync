@@ -1,0 +1,9 @@
+{
+  "id": "nexus-sync",
+  "name": "Nexus Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.6.0",
+  "description": "Self-hosted, cross-platform real-time sync and private plugin ecosystem manager for Obsidian.",
+  "author": "Nexus",
+  "isDesktopOnly": false
+}

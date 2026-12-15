@@ -1,0 +1,4 @@
+# Replace with your domain when deploying with Caddy
+sync.example.com {
+    reverse_proxy nexus-server:8787
+}
