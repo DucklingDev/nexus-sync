@@ -1,12 +1,14 @@
 import type { WSSyncChangePayload } from "@nexus/protocol";
 import { Notice, Plugin, TFile } from "obsidian";
+import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "./config/env-sync";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
 import { detectDevicePlatform } from "./devices/platform";
 import {
   PluginDistributionManager,
   createObsidianPluginHost
 } from "./plugins/manager";
-import { IndexedDBSyncStateStore } from "./storage/sync-state-store";
+import { type FullRestoreReport, FullVaultRecovery } from "./recovery/restore";
+import { IndexedDBSyncStateStore, type SyncStateStore } from "./storage/sync-state-store";
 import { VaultFileSystem } from "./storage/vault-fs";
 import { SyncEngine } from "./sync/engine";
 import { NexusHttpClient } from "./transport/http-client";
@@ -19,8 +21,10 @@ export default class NexusSyncPlugin extends Plugin {
   vaultFs!: VaultFileSystem;
   httpClient!: NexusHttpClient;
   wsClient!: NexusWSClient;
+  syncStore: SyncStateStore | null = null;
   syncEngine: SyncEngine | null = null;
   pluginManager!: PluginDistributionManager;
+  vaultRecovery: FullVaultRecovery | null = null;
 
   private statusBar: NexusStatusBar | null = null;
   private connectionState: ConnectionState = "disconnected";
@@ -35,7 +39,6 @@ export default class NexusSyncPlugin extends Plugin {
       () => this.settings.deviceToken
     );
 
-    this.initSyncEngine();
     this.pluginManager = new PluginDistributionManager({
       platform: detectDevicePlatform(),
       vaultFs: this.vaultFs,
@@ -45,6 +48,7 @@ export default class NexusSyncPlugin extends Plugin {
       selfPluginId: this.manifest.id,
       onNotice: (msg) => new Notice(msg, 6000)
     });
+    this.initSyncEngine();
 
     this.wsClient = new NexusWSClient({
       getServerUrl: () => this.settings.serverUrl,
@@ -98,6 +102,12 @@ export default class NexusSyncPlugin extends Plugin {
       callback: () => void this.reconcilePlugins()
     });
 
+    this.addCommand({
+      id: "nexus-sync-full-restore",
+      name: "Restore complete vault and environment",
+      callback: () => void this.restoreCompleteEnvironment()
+    });
+
     if (this.settings.autoConnect && this.settings.deviceToken) {
       this.wsClient.connect();
     }
@@ -113,16 +123,21 @@ export default class NexusSyncPlugin extends Plugin {
   private initSyncEngine(): void {
     if (!this.settings.deviceId) {
       this.syncEngine = null;
+      this.vaultRecovery = null;
       return;
     }
     const vaultId = this.app.vault.getName();
+    const platform = detectDevicePlatform();
+    const envMapper = new EnvSyncMapper(platform, () => this.settings.envSync, this.manifest.id);
+    this.syncStore = new IndexedDBSyncStateStore(`nexus-sync-${vaultId}`);
     this.syncEngine = new SyncEngine({
       vaultId,
       deviceId: this.settings.deviceId,
       deviceName: this.settings.deviceName || "Obsidian Device",
       vaultFs: this.vaultFs,
-      store: new IndexedDBSyncStateStore(`nexus-sync-${vaultId}`),
+      store: this.syncStore,
       transport: this.httpClient,
+      envMapper,
       onConflict: (origPath, conflictPath) => {
         new Notice(`Nexus Sync 冲突：已保留远程版本 ${origPath}，本地副本已保存为 ${conflictPath}`, 10_000);
       },
@@ -130,6 +145,14 @@ export default class NexusSyncPlugin extends Plugin {
         new Notice(`Nexus Sync 批量删除保护：检测到 ${count} 个删除操作，已暂停同步以保护数据。`, 10_000);
       }
     });
+    if (this.pluginManager) {
+      this.vaultRecovery = new FullVaultRecovery(
+        vaultId,
+        this.syncStore,
+        this.syncEngine,
+        this.pluginManager
+      );
+    }
   }
 
   private registerVaultWatchers(): void {
@@ -196,6 +219,24 @@ export default class NexusSyncPlugin extends Plugin {
     }
   }
 
+  async restoreCompleteEnvironment(): Promise<FullRestoreReport | null> {
+    if (!this.vaultRecovery || !this.settings.deviceToken) {
+      new Notice("请先注册并连接 Nexus Server");
+      return null;
+    }
+    try {
+      const report = await this.vaultRecovery.restoreCompleteEnvironment();
+      new Notice(
+        `完整环境恢复完成：拉取 ${report.filesPulled} 条变更，安装 ${report.pluginSummary.installed.length} 个插件，更新 ${report.pluginSummary.updated.length} 个插件`,
+        8000
+      );
+      return report;
+    } catch (err) {
+      new Notice(`环境恢复失败: ${String(err)}`);
+      return null;
+    }
+  }
+
   async registerCurrentDevice(bootstrapSecret: string): Promise<void> {
     const res = await this.httpClient.registerDevice({
       bootstrapSecret,
@@ -218,7 +259,14 @@ export default class NexusSyncPlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     const loaded = (await this.loadData()) as Partial<NexusSyncSettings> | null;
-    this.settings = { ...DEFAULT_SETTINGS, ...(loaded ?? {}) };
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...(loaded ?? {}),
+      envSync: {
+        ...DEFAULT_ENV_SYNC_CONFIG,
+        ...(loaded?.envSync ?? {})
+      }
+    };
   }
 
   async saveSettings(): Promise<void> {

@@ -6,6 +6,7 @@ import {
   sha256Hex,
   threeWayMerge
 } from "@nexus/shared";
+import type { EnvSyncMapper } from "../config/env-sync";
 import type { PendingSyncOp, SyncStateStore, SyncedFileState } from "../storage/sync-state-store";
 import type { VaultFileSystem } from "../storage/vault-fs";
 import type { SyncTransport } from "../transport/http-client";
@@ -17,6 +18,7 @@ export interface SyncEngineOptions {
   vaultFs: VaultFileSystem;
   store: SyncStateStore;
   transport: SyncTransport;
+  envMapper?: EnvSyncMapper;
   excludePrefixes?: string[];
   bulkDeleteThreshold?: number;
   onConflict?: (path: string, conflictCopyPath: string) => void;
@@ -40,7 +42,24 @@ export class SyncEngine {
 
   isExcluded(rawPath: string): boolean {
     const path = normalizeVaultPath(rawPath);
+    if (path.startsWith(".obsidian/") && this.opts.envMapper) {
+      return this.opts.envMapper.toRemotePath(path) === null;
+    }
     return this.excludePrefixes.some((prefix) => path.startsWith(prefix));
+  }
+
+  private toRemotePath(localPath: string): string | null {
+    if (this.opts.envMapper) {
+      return this.opts.envMapper.toRemotePath(localPath);
+    }
+    return normalizeVaultPath(localPath);
+  }
+
+  private toLocalPath(remotePath: string): string | null {
+    if (this.opts.envMapper) {
+      return this.opts.envMapper.toLocalPath(remotePath);
+    }
+    return normalizeVaultPath(remotePath);
   }
 
   isSuppressed(rawPath: string): boolean {
@@ -146,7 +165,11 @@ export class SyncEngine {
   }
 
   async scanLocalVault(): Promise<void> {
-    const localFiles = await this.opts.vaultFs.listFilesRecursive("", this.excludePrefixes);
+    const contentFiles = await this.opts.vaultFs.listFilesRecursive("", this.excludePrefixes);
+    const envFiles = this.opts.envMapper
+      ? await this.opts.envMapper.listSyncableEnvFiles(this.opts.vaultFs)
+      : [];
+    const localFiles = [...contentFiles, ...envFiles];
     const localSet = new Set(localFiles);
     const trackedFiles = await this.opts.store.listFiles();
 
@@ -192,9 +215,12 @@ export class SyncEngine {
         (await this.opts.store.getFileByPath(op.path));
       if (!tracked || tracked.deleted) return;
 
+      const remotePath = this.toRemotePath(tracked.path);
+      if (!remotePath) return;
+
       const outcome = await this.opts.transport.pushFile(this.opts.vaultId, {
         fileId: tracked.fileId,
-        path: tracked.path,
+        path: remotePath,
         baseVersion: tracked.version,
         sha256: tracked.sha256,
         size: 0,
@@ -228,12 +254,16 @@ export class SyncEngine {
       return;
     }
 
+    const remotePath = this.toRemotePath(op.path);
+    if (!remotePath) return;
+    const remoteOldPath = op.oldPath ? this.toRemotePath(op.oldPath) ?? undefined : undefined;
+
     await this.opts.transport.putBlob(this.opts.vaultId, meta.sha256, bytes);
 
     const outcome = await this.opts.transport.pushFile(this.opts.vaultId, {
       fileId: tracked?.fileId,
-      path: op.path,
-      oldPath: op.oldPath,
+      path: remotePath,
+      oldPath: remoteOldPath,
       baseVersion: tracked?.version ?? 0,
       sha256: meta.sha256,
       size: meta.size,
@@ -245,16 +275,16 @@ export class SyncEngine {
       const record = outcome.result.file;
       await this.opts.store.putFile({
         fileId: record.fileId,
-        path: record.path,
+        path: op.path,
         version: record.version,
         sha256: record.sha256,
         size: record.size,
         mtime: record.mtime,
         deleted: false,
-        baseText: isMergeableTextPath(record.path) ? decodeUtf8(bytes) : undefined
+        baseText: isMergeableTextPath(op.path) ? decodeUtf8(bytes) : undefined
       });
       await this.advanceSeq(outcome.result.seq);
-      this.opts.onSyncActivity?.(`Uploaded ${record.path} (v${record.version})`);
+      this.opts.onSyncActivity?.(`Uploaded ${op.path} (v${record.version})`);
       return;
     }
 
@@ -349,23 +379,29 @@ export class SyncEngine {
       return;
     }
 
+    const localPath = this.toLocalPath(event.path);
+    if (!localPath) {
+      return;
+    }
+    const localOldPath = event.oldPath ? this.toLocalPath(event.oldPath) ?? undefined : undefined;
+
     const tracked =
       (await this.opts.store.getFileById(event.fileId)) ??
-      (event.oldPath ? await this.opts.store.getFileByPath(event.oldPath) : null) ??
-      (await this.opts.store.getFileByPath(event.path));
+      (localOldPath ? await this.opts.store.getFileByPath(localOldPath) : null) ??
+      (await this.opts.store.getFileByPath(localPath));
 
     if (tracked && tracked.version >= event.version) {
       return;
     }
 
     if (event.deleted || event.action === "delete") {
-      const targetPath = tracked?.path ?? event.path;
+      const targetPath = tracked?.path ?? localPath;
       await this.withSuppressed(targetPath, async () => {
         await this.opts.vaultFs.remove(targetPath);
       });
       await this.opts.store.putFile({
         fileId: event.fileId,
-        path: event.path,
+        path: localPath,
         version: event.version,
         sha256: event.sha256,
         size: 0,
@@ -376,10 +412,10 @@ export class SyncEngine {
       return;
     }
 
-    if (event.action === "rename" && event.oldPath && (await this.opts.vaultFs.exists(event.oldPath))) {
-      await this.withSuppressed(event.oldPath, async () => {
-        await this.withSuppressed(event.path, async () => {
-          await this.opts.vaultFs.rename(event.oldPath!, event.path);
+    if (event.action === "rename" && localOldPath && (await this.opts.vaultFs.exists(localOldPath))) {
+      await this.withSuppressed(localOldPath, async () => {
+        await this.withSuppressed(localPath, async () => {
+          await this.opts.vaultFs.rename(localOldPath, localPath);
         });
       });
     }
@@ -388,23 +424,23 @@ export class SyncEngine {
     const remoteBytes = await this.opts.transport.getBlob(this.opts.vaultId, event.sha256);
     const actualSha = await sha256Hex(remoteBytes);
     if (actualSha !== event.sha256) {
-      throw new Error(`Blob integrity check failed for ${event.path}`);
+      throw new Error(`Blob integrity check failed for ${localPath}`);
     }
 
     // Check if local file has unpushed edits before overwriting
-    const localMeta = await this.opts.vaultFs.getFileMeta(event.path);
+    const localMeta = await this.opts.vaultFs.getFileMeta(localPath);
     if (localMeta && localMeta.sha256 !== event.sha256 && (!tracked || localMeta.sha256 !== tracked.sha256)) {
-      const localBytes = await this.opts.vaultFs.readBinary(event.path);
-      if (isMergeableTextPath(event.path) && tracked?.baseText !== undefined) {
+      const localBytes = await this.opts.vaultFs.readBinary(localPath);
+      if (isMergeableTextPath(localPath) && tracked?.baseText !== undefined) {
         const merge = threeWayMerge(tracked.baseText, decodeUtf8(localBytes), decodeUtf8(remoteBytes));
         if (!merge.hasConflict) {
           const mergedBytes = encodeUtf8(merge.merged);
-          await this.withSuppressed(event.path, async () => {
-            await this.opts.vaultFs.writeBinary(event.path, mergedBytes);
+          await this.withSuppressed(localPath, async () => {
+            await this.opts.vaultFs.writeBinary(localPath, mergedBytes);
           });
           await this.opts.store.putFile({
             fileId: event.fileId,
-            path: event.path,
+            path: localPath,
             version: event.version,
             sha256: event.sha256,
             size: event.size,
@@ -412,33 +448,33 @@ export class SyncEngine {
             deleted: false,
             baseText: decodeUtf8(remoteBytes)
           });
-          await this.enqueueUpsert(event.path);
+          await this.enqueueUpsert(localPath);
           return;
         }
       }
 
-      const conflictPath = buildConflictCopyPath(event.path, this.opts.deviceName);
+      const conflictPath = buildConflictCopyPath(localPath, this.opts.deviceName);
       await this.withSuppressed(conflictPath, async () => {
         await this.opts.vaultFs.writeBinary(conflictPath, localBytes);
       });
-      this.opts.onConflict?.(event.path, conflictPath);
+      this.opts.onConflict?.(localPath, conflictPath);
     }
 
-    await this.withSuppressed(event.path, async () => {
-      await this.opts.vaultFs.writeBinary(event.path, remoteBytes);
+    await this.withSuppressed(localPath, async () => {
+      await this.opts.vaultFs.writeBinary(localPath, remoteBytes);
     });
 
     await this.opts.store.putFile({
       fileId: event.fileId,
-      path: event.path,
+      path: localPath,
       version: event.version,
       sha256: event.sha256,
       size: event.size,
       mtime: event.mtime,
       deleted: false,
-      baseText: isMergeableTextPath(event.path) ? decodeUtf8(remoteBytes) : undefined
+      baseText: isMergeableTextPath(localPath) ? decodeUtf8(remoteBytes) : undefined
     });
-    this.opts.onSyncActivity?.(`Synced ${event.path} (v${event.version})`);
+    this.opts.onSyncActivity?.(`Synced ${localPath} (v${event.version})`);
   }
 
   private async advanceSeq(seq: number): Promise<void> {

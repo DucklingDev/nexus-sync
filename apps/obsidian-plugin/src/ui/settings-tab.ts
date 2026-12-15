@@ -12,7 +12,7 @@ export class NexusSyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Nexus Sync (V0.3)" });
+    containerEl.createEl("h2", { text: "Nexus Sync (V0.4)" });
 
     new Setting(containerEl)
       .setName("Server URL")
@@ -130,6 +130,68 @@ export class NexusSyncSettingTab extends PluginSettingTab {
           await this.plugin.reconcilePlugins();
           new Notice("已完成插件分发检查");
         })
+      );
+
+    containerEl.createEl("h3", { text: "环境分级同步（全局 / 平台 / 设备独立）" });
+
+    new Setting(containerEl)
+      .setName("同步主题与 CSS Snippets")
+      .setDesc("全局同步 .obsidian/themes、snippets 与 appearance.json")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.envSync.syncThemesAndCss).onChange(async (value) => {
+          this.plugin.settings.envSync.syncThemesAndCss = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("同步插件配置 (data.json)")
+      .setDesc("全局同步其他插件配置，始终排除 nexus-sync 本地密钥与设备凭证")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.envSync.syncPluginConfigs).onChange(async (value) => {
+          this.plugin.settings.envSync.syncPluginConfigs = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("按平台同步快捷键 (hotkeys.json)")
+      .setDesc("macOS / Windows / Linux / 移动端各自独立保存，不互相覆盖")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.envSync.syncHotkeysByPlatform)
+          .onChange(async (value) => {
+            this.plugin.settings.envSync.syncHotkeysByPlatform = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("排除同步配置的插件 ID")
+      .setDesc("逗号分隔，例如 local-only-plugin,another-plugin")
+      .addText((text) =>
+        text
+          .setPlaceholder("plugin-a,plugin-b")
+          .setValue(this.plugin.settings.envSync.excludedPluginConfigIds.join(","))
+          .onChange(async (value) => {
+            this.plugin.settings.envSync.excludedPluginConfigIds = value
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("完整仓库恢复")
+      .setDesc("新设备一键拉取全部笔记、环境配置并自动安装私有插件（工作区布局保持设备独立）")
+      .addButton((btn) =>
+        btn
+          .setButtonText("一键恢复完整环境")
+          .setCta()
+          .onClick(async () => {
+            await this.plugin.restoreCompleteEnvironment();
+          })
       );
   }
 }

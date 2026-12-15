@@ -1,3 +1,5 @@
+import { DEFAULT_ENV_SYNC_CONFIG, type EnvSyncConfig } from "./env-sync";
+
 export interface NexusSyncSettings {
   serverUrl: string;
   deviceName: string;
@@ -6,6 +8,7 @@ export interface NexusSyncSettings {
   autoConnect: boolean;
   autoSyncPlugins: boolean;
   trustedPublisherPublicKey: string;
+  envSync: EnvSyncConfig;
 }
 
 export const DEFAULT_SETTINGS: NexusSyncSettings = {
@@ -15,5 +18,6 @@ export const DEFAULT_SETTINGS: NexusSyncSettings = {
   deviceToken: "",
   autoConnect: true,
   autoSyncPlugins: true,
-  trustedPublisherPublicKey: ""
+  trustedPublisherPublicKey: "",
+  envSync: { ...DEFAULT_ENV_SYNC_CONFIG }
 };
