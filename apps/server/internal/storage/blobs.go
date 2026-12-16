@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"time"
 )
 
 var (
@@ -106,4 +108,31 @@ func (s *BlobStore) TotalBytes() int64 {
 		return nil
 	})
 	return total
+}
+
+// PruneUnreferenced deletes blob files not present in keepSet that are older than minAge.
+func (s *BlobStore) PruneUnreferenced(keepSet map[string]struct{}, minAge time.Duration) (prunedCount int, freedBytes int64, err error) {
+	cutoff := time.Now().Add(-minAge)
+	walkErr := filepath.Walk(s.rootDir, func(path string, info os.FileInfo, wErr error) error {
+		if wErr != nil || info.IsDir() {
+			return nil
+		}
+		name := info.Name()
+		if strings.HasPrefix(name, ".tmp-") || !sha256Pattern.MatchString(name) {
+			return nil
+		}
+		if _, referenced := keepSet[name]; referenced {
+			return nil
+		}
+		if minAge > 0 && info.ModTime().After(cutoff) {
+			return nil
+		}
+		size := info.Size()
+		if removeErr := os.Remove(path); removeErr == nil {
+			prunedCount++
+			freedBytes += size
+		}
+		return nil
+	})
+	return prunedCount, freedBytes, walkErr
 }

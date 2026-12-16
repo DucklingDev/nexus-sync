@@ -38,7 +38,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *auth.Service) {
 	authSvc := auth.NewService(db, "test-secret")
 	syncService := syncsvc.NewService(db, blobs)
 	registrySvc := registry.NewService(db, blobs)
-	backupSvc, err := backup.NewService(t.TempDir(), syncService)
+	backupSvc, err := backup.NewService(t.TempDir(), db, syncService)
 	if err != nil {
 		t.Fatalf("init backup service: %v", err)
 	}
