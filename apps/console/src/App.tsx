@@ -170,6 +170,9 @@ export function App() {
   const [showSecret, setShowSecret] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
   const [runningGC, setRunningGC] = useState<boolean>(false);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadOverwrite, setUploadOverwrite] = useState<boolean>(true);
+  const [uploadingPlugin, setUploadingPlugin] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
 
@@ -411,6 +414,38 @@ export function App() {
       body: JSON.stringify({ platform, enabled, channel: "stable" })
     });
     setNotice(`已更新 ${pluginId} 在 ${PLATFORM_LABELS[platform] ?? platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
+  };
+
+  const handleUploadPluginZip = async () => {
+    if (!uploadFile) {
+      setError("请先选择一个包含 manifest.json 和 main.js 的 .zip 压缩包");
+      return;
+    }
+    setError("");
+    setUploadingPlugin(true);
+    try {
+      const form = new FormData();
+      form.append("file", uploadFile);
+      form.append("channel", "stable");
+      form.append("overwrite", uploadOverwrite ? "1" : "0");
+
+      const res = await fetch(`${apiBase}/api/v1/registry/plugins/upload-zip`, {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form
+      });
+      const body = (await res.json()) as { name?: string; version?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(body.error || `上传失败 (${res.status})`);
+      }
+      setUploadFile(null);
+      setNotice(`已发布 ${body.name ?? "插件"} v${body.version ?? ""}，并已通过 WebSocket 自动推送到所有在线设备！`);
+      await loadAll();
+    } catch (err) {
+      setError(`上传插件失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUploadingPlugin(false);
+    }
   };
 
   const handleGenerateRandomSecret = () => {
@@ -965,12 +1000,52 @@ export function App() {
             <div className="card">
               <div className="card-header">
                 <div>
-                  <h3 className="card-title">已发布的私有插件</h3>
+                  <h3 className="card-title">私有插件仓库与一键推送</h3>
                   <p className="card-desc">
-                    通过 <code className="mono">nexus publish ./plugin-dir</code> 本地签名并推送到所有在线设备
+                    直接选择包含 <code className="mono">manifest.json</code> 和{" "}
+                    <code className="mono">main.js</code> 的 <code className="mono">.zip</code>{" "}
+                    压缩包上传，服务端将自动签名并实时推送到所有在线设备安装启用。
                   </p>
                 </div>
               </div>
+
+              <div className="upload-zone">
+                <div>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {uploadFile ? `已选择：${uploadFile.name} (${formatBytes(uploadFile.size)})` : "选择插件压缩包 (.zip)"}
+                  </strong>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                    支持直接压缩 3 个文件或包含一层插件文件夹的 .zip 包
+                  </div>
+                </div>
+                <div className="upload-zone-controls">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={uploadOverwrite}
+                      onChange={(e) => setUploadOverwrite(e.target.checked)}
+                    />
+                    允许覆盖同版本
+                  </label>
+                  <label className="btn btn-secondary">
+                    选择 .zip 文件
+                    <input
+                      type="file"
+                      accept=".zip,application/zip"
+                      style={{ display: "none" }}
+                      onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                  <button
+                    className="btn btn-primary"
+                    disabled={!uploadFile || uploadingPlugin}
+                    onClick={() => void handleUploadPluginZip()}
+                  >
+                    {uploadingPlugin ? "上传推送中..." : "上传并推送至所有设备"}
+                  </button>
+                </div>
+              </div>
+
               <div className="table-wrap">
                 <table>
                   <thead>

@@ -86,6 +86,7 @@ func (s *Server) routes() {
 
 	// V0.3 Private Plugin Registry endpoints
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/publish", s.handlePublishPlugin)
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/upload-zip", s.handleUploadPluginZip)
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/rollback", s.handleRollbackPlugin)
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/policy", s.handleSetPluginPolicy)
 	s.mux.HandleFunc("GET /api/v1/registry/desired", s.handleDesiredPlugins)
@@ -377,6 +378,55 @@ func (s *Server) handlePublishPlugin(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
+		return
+	}
+
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": rel.PluginID,
+		"version":  rel.Version,
+		"action":   "release",
+	})
+	writeJSON(w, http.StatusCreated, rel)
+}
+
+func (s *Server) handleUploadPluginZip(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "admin login or publish secret required")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 50<<20) // 50 MiB max zip
+	if err := r.ParseMultipartForm(50 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "请上传有效的 .zip 压缩包（最大 50MB）")
+		return
+	}
+
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "缺少 file 上传字段")
+		return
+	}
+	defer file.Close()
+
+	zipBytes, err := io.ReadAll(file)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "读取压缩包失败")
+		return
+	}
+
+	channel := r.FormValue("channel")
+	if channel == "" {
+		channel = "stable"
+	}
+	overwrite := r.FormValue("overwrite") == "true" || r.FormValue("overwrite") == "1"
+
+	rel, err := s.registrySvc.PublishFromZip(r.Context(), zipBytes, channel, overwrite)
+	if err != nil {
+		if errors.Is(err, registry.ErrDowngradeNotAllowed) {
+			writeError(w, http.StatusConflict, "该版本已存在或低于当前版本（可勾选「覆盖同版本」后重试）")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
