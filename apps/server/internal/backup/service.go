@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,14 +26,15 @@ type BackupInfo struct {
 
 type Service struct {
 	backupDir string
+	db        *sql.DB
 	syncSvc   *syncsvc.Service
 }
 
-func NewService(backupDir string, syncSvc *syncsvc.Service) (*Service, error) {
+func NewService(backupDir string, db *sql.DB, syncSvc *syncsvc.Service) (*Service, error) {
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create backup dir: %w", err)
 	}
-	return &Service{backupDir: backupDir, syncSvc: syncSvc}, nil
+	return &Service{backupDir: backupDir, db: db, syncSvc: syncSvc}, nil
 }
 
 func (s *Service) CreateVaultSnapshot(ctx context.Context, vaultID string) (*BackupInfo, error) {

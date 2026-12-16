@@ -42,12 +42,33 @@ func main() {
 	authSvc := auth.NewService(db, bootstrapSecret)
 	syncService := syncsvc.NewService(db, blobs)
 	registrySvc := registry.NewService(db, blobs)
-	backupSvc, err := backup.NewService(filepath.Join(dataDir, "backups"), syncService)
+	backupSvc, err := backup.NewService(filepath.Join(dataDir, "backups"), db, syncService)
 	if err != nil {
 		log.Fatalf("init backup service: %v", err)
 	}
 	hub := ws.NewHub(authSvc)
 	handler := api.NewServer(authSvc, syncService, registrySvc, backupSvc, publishSecret, consoleDir, hub)
+
+	// Background daily GC scheduler for expired versions, old snapshots, and orphan blobs
+	gcStop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				report, err := backupSvc.RunGC(context.Background(), 5*time.Minute)
+				if err != nil {
+					log.Printf("scheduled GC failed: %v", err)
+				} else if report.PrunedVersions > 0 || report.PrunedBlobs > 0 || report.PrunedBackups > 0 {
+					log.Printf("scheduled GC complete: pruned %d versions, %d blobs, %d backups (freed %d bytes)",
+						report.PrunedVersions, report.PrunedBlobs, report.PrunedBackups, report.FreedBytes)
+				}
+			case <-gcStop:
+				return
+			}
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -65,6 +86,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	close(gcStop)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

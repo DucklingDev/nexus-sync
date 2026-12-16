@@ -96,6 +96,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/admin/plugins", s.handleAdminPlugins)
 	s.mux.HandleFunc("GET /api/v1/admin/settings", s.handleGetAdminSettings)
 	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleUpdateAdminSettings)
+	s.mux.HandleFunc("POST /api/v1/admin/gc", s.handleRunGC)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files", s.handleListFiles)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/{fileId}/versions", s.handleListFileVersions)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/{fileId}/restore", s.handleRestoreFileVersion)
@@ -570,8 +571,15 @@ func (s *Server) handleGetAdminSettings(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "failed to load settings")
 		return
 	}
+	retention := backup.DefaultRetentionPolicy()
+	if s.backupSvc != nil {
+		retention = s.backupSvc.GetRetentionPolicy(r.Context())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bootstrapSecret": secret,
+		"bootstrapSecret":      secret,
+		"historyRetentionDays": retention.HistoryRetentionDays,
+		"maxVersionsPerFile":   retention.MaxVersionsPerFile,
+		"maxBackups":           retention.MaxBackups,
 	})
 }
 
@@ -581,24 +589,77 @@ func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		BootstrapSecret string `json:"bootstrapSecret"`
+		BootstrapSecret      *string `json:"bootstrapSecret"`
+		HistoryRetentionDays *int    `json:"historyRetentionDays"`
+		MaxVersionsPerFile   *int    `json:"maxVersionsPerFile"`
+		MaxBackups           *int    `json:"maxBackups"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.authSvc.SetBootstrapSecret(r.Context(), strings.TrimSpace(req.BootstrapSecret)); err != nil {
-		if errors.Is(err, auth.ErrWeakBootstrapSecret) {
-			writeError(w, http.StatusBadRequest, "密钥长度至少需要 6 位字符")
+
+	if req.BootstrapSecret != nil {
+		if err := s.authSvc.SetBootstrapSecret(r.Context(), strings.TrimSpace(*req.BootstrapSecret)); err != nil {
+			if errors.Is(err, auth.ErrWeakBootstrapSecret) {
+				writeError(w, http.StatusBadRequest, "密钥长度至少需要 6 位字符")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to save bootstrap secret")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "failed to save settings")
-		return
+	}
+
+	if s.backupSvc != nil && (req.HistoryRetentionDays != nil || req.MaxVersionsPerFile != nil || req.MaxBackups != nil) {
+		cur := s.backupSvc.GetRetentionPolicy(r.Context())
+		if req.HistoryRetentionDays != nil {
+			cur.HistoryRetentionDays = *req.HistoryRetentionDays
+		}
+		if req.MaxVersionsPerFile != nil {
+			cur.MaxVersionsPerFile = *req.MaxVersionsPerFile
+		}
+		if req.MaxBackups != nil {
+			cur.MaxBackups = *req.MaxBackups
+		}
+		if err := s.backupSvc.SaveRetentionPolicy(r.Context(), cur); err != nil {
+			writeError(w, http.StatusBadRequest, "保留策略参数必须为大于等于 1 的整数")
+			return
+		}
+	}
+
+	secret, _ := s.authSvc.GetBootstrapSecret(r.Context())
+	retention := backup.DefaultRetentionPolicy()
+	if s.backupSvc != nil {
+		retention = s.backupSvc.GetRetentionPolicy(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"updated":         true,
-		"bootstrapSecret": strings.TrimSpace(req.BootstrapSecret),
+		"updated":              true,
+		"bootstrapSecret":      secret,
+		"historyRetentionDays": retention.HistoryRetentionDays,
+		"maxVersionsPerFile":   retention.MaxVersionsPerFile,
+		"maxBackups":           retention.MaxBackups,
 	})
+}
+
+func (s *Server) handleRunGC(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusUnauthorized, "admin login required")
+		return
+	}
+	if s.backupSvc == nil {
+		writeError(w, http.StatusNotImplemented, "backup service disabled")
+		return
+	}
+	minAge := 5 * time.Minute
+	if r.URL.Query().Get("immediate") == "1" {
+		minAge = 0
+	}
+	report, err := s.backupSvc.RunGC(r.Context(), minAge)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {

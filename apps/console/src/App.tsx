@@ -164,8 +164,12 @@ export function App() {
   const [selectedFile, setSelectedFile] = useState<FileRecord | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [adminBootstrapSecret, setAdminBootstrapSecret] = useState<string>("");
+  const [historyRetentionDays, setHistoryRetentionDays] = useState<number>(90);
+  const [maxVersionsPerFile, setMaxVersionsPerFile] = useState<number>(50);
+  const [maxBackups, setMaxBackups] = useState<number>(10);
   const [showSecret, setShowSecret] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
+  const [runningGC, setRunningGC] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
 
@@ -253,12 +257,20 @@ export function App() {
         apiFetch("/api/v1/admin/overview") as Promise<OverviewData>,
         apiFetch("/api/v1/admin/plugins") as Promise<{ plugins: PluginSummary[] }>,
         apiFetch("/api/v1/backups") as Promise<{ backups: BackupInfo[] }>,
-        apiFetch("/api/v1/admin/settings") as Promise<{ bootstrapSecret: string }>
+        apiFetch("/api/v1/admin/settings") as Promise<{
+          bootstrapSecret: string;
+          historyRetentionDays: number;
+          maxVersionsPerFile: number;
+          maxBackups: number;
+        }>
       ]);
       setOverview(ov);
       setPlugins(pl.plugins ?? []);
       setBackups(bk.backups ?? []);
       setAdminBootstrapSecret(st.bootstrapSecret ?? "");
+      if (st.historyRetentionDays) setHistoryRetentionDays(st.historyRetentionDays);
+      if (st.maxVersionsPerFile) setMaxVersionsPerFile(st.maxVersionsPerFile);
+      if (st.maxBackups) setMaxBackups(st.maxBackups);
       if (ov.vaults.length > 0 && !ov.vaults.some((v) => v.id === selectedVault)) {
         setSelectedVault(ov.vaults[0]!.id);
       }
@@ -433,6 +445,52 @@ export function App() {
       setNotice("已复制 Bootstrap Secret 到剪贴板");
     } catch {
       setError("复制失败，请手动选中复制");
+    }
+  };
+
+  const handleSaveRetention = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSavingSettings(true);
+    try {
+      await apiFetch("/api/v1/admin/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          historyRetentionDays,
+          maxVersionsPerFile,
+          maxBackups
+        })
+      });
+      setNotice(
+        `已保存存储保留策略：保留 ${historyRetentionDays} 天 / 单文件最多 ${maxVersionsPerFile} 版 / 最多 ${maxBackups} 份快照`
+      );
+    } catch (err) {
+      setError(`保存保留策略失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleRunGC = async () => {
+    setError("");
+    setRunningGC(true);
+    try {
+      const report = (await apiFetch("/api/v1/admin/gc?immediate=1", {
+        method: "POST"
+      })) as {
+        prunedVersions: number;
+        prunedBackups: number;
+        prunedBlobs: number;
+        freedBytes: number;
+      };
+      setNotice(
+        `清理完成：回收 ${report.prunedVersions} 条过期历史版本、${report.prunedBlobs} 个孤儿对象、${report.prunedBackups} 份旧快照，共释放 ${formatBytes(report.freedBytes)}`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(`执行清理失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunningGC(false);
     }
   };
 
@@ -1094,69 +1152,144 @@ export function App() {
           )}
 
           {tab === "settings" && (
-            <div className="card" style={{ maxWidth: 660 }}>
-              <div className="card-header">
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <span className="kpi-icon indigo">
-                    <IconShield />
-                  </span>
-                  <div>
-                    <h3 className="card-title">入网安全密钥 (Bootstrap Secret)</h3>
-                    <p className="card-desc">
-                      用于新设备首次注册与新管理员注册；修改后立即持久化生效，无需重启服务。
-                    </p>
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-header">
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span className="kpi-icon indigo">
+                      <IconShield />
+                    </span>
+                    <div>
+                      <h3 className="card-title">入网安全密钥 (Bootstrap Secret)</h3>
+                      <p className="card-desc">
+                        用于新设备首次注册与新管理员注册；修改后立即持久化生效，无需重启服务。
+                      </p>
+                    </div>
                   </div>
                 </div>
+
+                <form onSubmit={(e) => void handleSaveBootstrapSecret(e)}>
+                  <div className="field">
+                    <label>当前 Bootstrap Secret</label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input mono"
+                        required
+                        minLength={6}
+                        type={showSecret ? "text" : "password"}
+                        value={adminBootstrapSecret}
+                        onChange={(e) => setAdminBootstrapSecret(e.target.value)}
+                        placeholder="至少 6 位字符"
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setShowSecret((s) => !s)}
+                      >
+                        {showSecret ? "隐藏" : "显示"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void handleCopySecret()}
+                      >
+                        复制
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={savingSettings}
+                    >
+                      {savingSettings ? "保存中..." : "保存新密钥"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleGenerateRandomSecret}
+                    >
+                      随机生成高强度密钥
+                    </button>
+                  </div>
+                </form>
               </div>
 
-              <form onSubmit={(e) => void handleSaveBootstrapSecret(e)}>
-                <div className="field">
-                  <label>当前 Bootstrap Secret</label>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="input mono"
-                      required
-                      minLength={6}
-                      type={showSecret ? "text" : "password"}
-                      value={adminBootstrapSecret}
-                      onChange={(e) => setAdminBootstrapSecret(e.target.value)}
-                      placeholder="至少 6 位字符"
-                      style={{ flex: 1 }}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => setShowSecret((s) => !s)}
-                    >
-                      {showSecret ? "隐藏" : "显示"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void handleCopySecret()}
-                    >
-                      复制
-                    </button>
+              <div className="card">
+                <div className="card-header">
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span className="kpi-icon amber">
+                      <IconHardDrive />
+                    </span>
+                    <div>
+                      <h3 className="card-title">历史保留策略与垃圾回收 (GC)</h3>
+                      <p className="card-desc">
+                        服务端每 24 小时自动清理过期历史版本与孤儿对象（始终保留每个文件的最新版本与全部插件包）。
+                      </p>
+                    </div>
                   </div>
                 </div>
 
-                <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={savingSettings}
-                  >
-                    {savingSettings ? "保存中..." : "保存新密钥"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={handleGenerateRandomSecret}
-                  >
-                    随机生成高强度密钥
-                  </button>
-                </div>
-              </form>
+                <form onSubmit={(e) => void handleSaveRetention(e)}>
+                  <div className="field">
+                    <label>历史版本保留天数</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={1}
+                      max={3650}
+                      required
+                      value={historyRetentionDays}
+                      onChange={(e) => setHistoryRetentionDays(Number(e.target.value) || 1)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>单文件最多保留版本数</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      required
+                      value={maxVersionsPerFile}
+                      onChange={(e) => setMaxVersionsPerFile(Number(e.target.value) || 1)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>整库快照最多保留份数 (.tar.gz)</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={1}
+                      max={100}
+                      required
+                      value={maxBackups}
+                      onChange={(e) => setMaxBackups(Number(e.target.value) || 1)}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={savingSettings}
+                    >
+                      保存保留策略
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={runningGC}
+                      onClick={() => void handleRunGC()}
+                    >
+                      {runningGC ? "清理中..." : "立即清理并释放空间"}
+                    </button>
+                  </div>
+                </form>
+              </div>
             </div>
           )}
         </main>
