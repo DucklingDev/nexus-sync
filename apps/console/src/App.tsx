@@ -70,8 +70,10 @@ interface PluginSummary {
   name: string;
   description: string;
   isDesktopOnly: boolean;
+  globalEnabled: boolean;
   activeStableVersion: string;
   activeDevVersion: string;
+  devicePolicies: Record<string, boolean>;
 }
 
 interface FileRecord {
@@ -404,16 +406,43 @@ export function App() {
     await loadVersions(file);
   };
 
-  const handleTogglePlatformPolicy = async (
-    pluginId: string,
-    platform: string,
-    enabled: boolean
+  const handleTogglePluginGlobal = async (plugin: PluginSummary) => {
+    const next = !plugin.globalEnabled;
+    try {
+      await apiFetch(`/api/v1/registry/plugins/${encodeURIComponent(plugin.pluginId)}/toggle`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: next })
+      });
+      setNotice(
+        `已全局${next ? "开启" : "关闭"}插件「${plugin.name}」，已同步推送至所有在线设备`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(`切换插件状态失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleToggleDevicePolicy = async (
+    plugin: PluginSummary,
+    device: DeviceInfo,
+    currentlyEnabled: boolean
   ) => {
-    await apiFetch(`/api/v1/registry/plugins/${encodeURIComponent(pluginId)}/policy`, {
-      method: "POST",
-      body: JSON.stringify({ platform, enabled, channel: "stable" })
-    });
-    setNotice(`已更新 ${pluginId} 在 ${PLATFORM_LABELS[platform] ?? platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
+    const next = !currentlyEnabled;
+    try {
+      await apiFetch(
+        `/api/v1/registry/plugins/${encodeURIComponent(plugin.pluginId)}/device-policy`,
+        {
+          method: "POST",
+          body: JSON.stringify({ deviceId: device.id, enabled: next })
+        }
+      );
+      setNotice(
+        `已为设备「${device.name}」${next ? "开启" : "关闭"}插件「${plugin.name}」，已实时推送`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(`更新设备分发策略失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleUploadPluginZip = async () => {
@@ -1051,54 +1080,107 @@ export function App() {
                   <thead>
                     <tr>
                       <th>插件信息</th>
-                      <th>稳定版本</th>
-                      <th>平台支持</th>
-                      <th>按平台分发策略</th>
+                      <th>版本</th>
+                      <th>全局开关（全端同步）</th>
+                      <th>已连接设备分发控制</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {plugins.map((p) => (
-                      <tr key={p.pluginId}>
-                        <td>
-                          <strong>{p.name}</strong>
-                          <div className="mono" style={{ color: "var(--text-muted)" }}>
-                            {p.pluginId}
-                          </div>
-                        </td>
-                        <td>
-                          <span className="tag indigo">
-                            {p.activeStableVersion ? `v${p.activeStableVersion}` : "-"}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`tag ${p.isDesktopOnly ? "amber" : "green"}`}>
-                            {p.isDesktopOnly ? "仅桌面端" : "全平台"}
-                          </span>
-                        </td>
-                        <td>
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {(["macos", "windows", "linux", "android", "ios"] as const).map(
-                              (plat) => (
-                                <button
-                                  key={plat}
-                                  className="btn btn-secondary btn-sm"
-                                  onClick={() =>
-                                    void handleTogglePlatformPolicy(p.pluginId, plat, true)
-                                  }
-                                >
-                                  {PLATFORM_LABELS[plat]}
-                                </button>
-                              )
+                    {plugins.map((p) => {
+                      const devices = overview?.devices ?? [];
+                      return (
+                        <tr key={p.pluginId}>
+                          <td>
+                            <strong>{p.name}</strong>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
+                              <span className="mono" style={{ color: "var(--text-muted)" }}>
+                                {p.pluginId}
+                              </span>
+                              <span className={`tag ${p.isDesktopOnly ? "amber" : "green"}`}>
+                                {p.isDesktopOnly ? "仅桌面端" : "全平台"}
+                              </span>
+                            </div>
+                          </td>
+                          <td>
+                            <span className="tag indigo">
+                              {p.activeStableVersion ? `v${p.activeStableVersion}` : "-"}
+                            </span>
+                          </td>
+                          <td>
+                            <div
+                              className="switch-wrap"
+                              onClick={() => void handleTogglePluginGlobal(p)}
+                            >
+                              <button
+                                type="button"
+                                className={`switch-track ${p.globalEnabled ? "is-on" : ""}`}
+                                aria-label={p.globalEnabled ? "关闭插件" : "开启插件"}
+                              >
+                                <span className="switch-thumb" />
+                              </button>
+                              <span
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 500,
+                                  color: p.globalEnabled ? "var(--text)" : "var(--text-muted)"
+                                }}
+                              >
+                                {p.globalEnabled ? "已开启" : "已关闭"}
+                              </span>
+                            </div>
+                          </td>
+                          <td>
+                            {devices.length === 0 ? (
+                              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                                暂无已连接设备，在 Obsidian 中注册设备后将显示在此处
+                              </span>
+                            ) : (
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {devices.map((dev) => {
+                                  const isMobile =
+                                    dev.platform === "android" || dev.platform === "ios";
+                                  const unsupported = p.isDesktopOnly && isMobile;
+                                  const devEnabled =
+                                    p.devicePolicies?.[dev.id] !== undefined
+                                      ? p.devicePolicies[dev.id]!
+                                      : true;
+                                  const effectiveOn =
+                                    p.globalEnabled && !unsupported && devEnabled;
+                                  return (
+                                    <button
+                                      key={dev.id}
+                                      type="button"
+                                      disabled={!p.globalEnabled || unsupported}
+                                      className={`device-pill-btn ${effectiveOn ? "is-enabled" : ""}`}
+                                      title={
+                                        !p.globalEnabled
+                                          ? "全局总开关已关闭"
+                                          : unsupported
+                                            ? "该插件仅支持桌面端"
+                                            : `点击为「${dev.name}」${devEnabled ? "关闭" : "开启"}该插件`
+                                      }
+                                      onClick={() =>
+                                        void handleToggleDevicePolicy(p, dev, devEnabled)
+                                      }
+                                    >
+                                      <span>{effectiveOn ? "✓" : "✕"}</span>
+                                      <span>{dev.name}</span>
+                                      <span style={{ opacity: 0.7, fontSize: 11 }}>
+                                        ({PLATFORM_LABELS[dev.platform] ?? dev.platform})
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                     {plugins.length === 0 && (
                       <tr>
                         <td colSpan={4} className="empty-state">
-                          私有插件仓库还是空的，用 <code>nexus keygen</code> 和{" "}
-                          <code>nexus publish</code> 发布你的第一个自研插件吧！
+                          私有插件仓库还是空的，点击上方「选择 .zip 文件」即可上传并自动推送到所有设备！
                         </td>
                       </tr>
                     )}
