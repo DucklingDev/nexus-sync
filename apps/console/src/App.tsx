@@ -1,4 +1,19 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  IconDashboard,
+  IconDatabase,
+  IconDevices,
+  IconFiles,
+  IconHardDrive,
+  IconLogo,
+  IconLogout,
+  IconMoon,
+  IconPlugins,
+  IconRefresh,
+  IconSettings,
+  IconShield,
+  IconSun
+} from "./icons";
 
 interface UserInfo {
   id: string;
@@ -82,11 +97,39 @@ interface BackupInfo {
   createdAt: string;
 }
 
+type NavTab = "overview" | "devices" | "plugins" | "files" | "settings";
+type ThemeMode = "light" | "dark";
+
+const TAB_TITLES: Record<NavTab, string> = {
+  overview: "概览与同步动态",
+  devices: "设备管理中心",
+  plugins: "私有插件仓库",
+  files: "文件与版本历史",
+  settings: "安全与系统设置"
+};
+
+const PLATFORM_LABELS: Record<string, string> = {
+  macos: "macOS",
+  windows: "Windows",
+  linux: "Linux",
+  android: "Android",
+  ios: "iOS / iPadOS"
+};
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getInitialTheme(): ThemeMode {
+  const saved = localStorage.getItem("nexus_console_theme");
+  if (saved === "light" || saved === "dark") return saved;
+  if (typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
 }
 
 export function App() {
@@ -95,6 +138,7 @@ export function App() {
       ? window.location.origin
       : "http://127.0.0.1:8787";
 
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [token, setToken] = useState<string>(() => localStorage.getItem("nexus_session_token") || "");
   const [authLoading, setAuthLoading] = useState(true);
   const [initialized, setInitialized] = useState(true);
@@ -110,12 +154,13 @@ export function App() {
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
   // Dashboard state
-  const [tab, setTab] = useState<"overview" | "devices" | "plugins" | "files" | "settings">("overview");
+  const [tab, setTab] = useState<NavTab>("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [selectedVault, setSelectedVault] = useState<string>("Nexus");
   const [files, setFiles] = useState<FileRecord[]>([]);
+  const [fileQuery, setFileQuery] = useState("");
   const [selectedFile, setSelectedFile] = useState<FileRecord | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [adminBootstrapSecret, setAdminBootstrapSecret] = useState<string>("");
@@ -123,6 +168,14 @@ export function App() {
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
+
+  // Sync theme to document root
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("nexus_console_theme", theme);
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
 
   const apiFetch = useCallback(
     async (path: string, init?: RequestInit) => {
@@ -157,7 +210,6 @@ export function App() {
     [apiBase, token]
   );
 
-  // Check server auth status on startup / token change
   useEffect(() => {
     let cancelled = false;
     async function checkStatus() {
@@ -169,9 +221,7 @@ export function App() {
         const data = (await res.json()) as AuthStatus;
         if (cancelled) return;
         setInitialized(data.initialized);
-        if (!data.initialized) {
-          setAuthMode("register");
-        }
+        if (!data.initialized) setAuthMode("register");
         if (data.authenticated && data.user) {
           setCurrentUser(data.user);
         } else {
@@ -245,9 +295,7 @@ export function App() {
   };
 
   useEffect(() => {
-    if (currentUser) {
-      void loadAll();
-    }
+    if (currentUser) void loadAll();
   }, [currentUser, loadAll]);
 
   useEffect(() => {
@@ -256,10 +304,15 @@ export function App() {
     }
   }, [currentUser, tab, selectedVault, loadFiles]);
 
+  const filteredFiles = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    if (!q) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(q));
+  }, [files, fileQuery]);
+
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError("");
-
     if (authMode === "register" && password !== confirmPassword) {
       setAuthError("两次输入的密码不一致");
       return;
@@ -311,7 +364,7 @@ export function App() {
 
   const handleRevokeDevice = async (deviceId: string) => {
     await apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, { method: "POST" });
-    setNotice(`已撤销设备 ${deviceId}`);
+    setNotice(`已撤销设备 ${deviceId} 的授权`);
     await loadAll();
   };
 
@@ -345,7 +398,7 @@ export function App() {
       method: "POST",
       body: JSON.stringify({ platform, enabled, channel: "stable" })
     });
-    setNotice(`已更新 ${pluginId} 在 ${platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
+    setNotice(`已更新 ${pluginId} 在 ${PLATFORM_LABELS[platform] ?? platform} 的分发策略：${enabled ? "启用" : "禁用"}`);
   };
 
   const handleGenerateRandomSecret = () => {
@@ -386,7 +439,7 @@ export function App() {
   if (authLoading) {
     return (
       <div className="auth-page">
-        <div className="auth-card" style={{ textAlign: "center", color: "var(--muted)" }}>
+        <div className="auth-card" style={{ textAlign: "center", color: "var(--text-muted)" }}>
           正在连接 Nexus Server...
         </div>
       </div>
@@ -396,39 +449,60 @@ export function App() {
   if (!currentUser) {
     return (
       <div className="auth-page">
+        <button
+          type="button"
+          className="btn btn-secondary btn-icon auth-theme-btn"
+          onClick={toggleTheme}
+          title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
+        >
+          {theme === "dark" ? <IconSun /> : <IconMoon />}
+        </button>
+
         <form className="auth-card" onSubmit={(e) => void handleAuthSubmit(e)}>
-          <h1>Nexus Console</h1>
+          <div className="auth-brand">
+            <IconLogo />
+            <span>Nexus Console</span>
+          </div>
+          <h1>
+            {!initialized
+              ? "初始化管理员账号"
+              : authMode === "login"
+                ? "欢迎回来"
+                : "注册新管理员"}
+          </h1>
           <p className="auth-subtitle">
             {!initialized
-              ? "首次启动：请创建你的管理员账号"
+              ? "首次启动无需密钥，创建管理员后即可统一管理所有设备与知识库"
               : authMode === "login"
-                ? "请登录你的私有知识库管理后台"
-                : "注册新管理员账号（需验证 Bootstrap Secret）"}
+                ? "登录以管理你的自托管 Obsidian 同步与插件生态"
+                : "需要验证服务端 Bootstrap Secret 才能创建额外账号"}
           </p>
 
-          {authError && <div className="error-box">{authError}</div>}
+          {authError && <div className="alert alert-error">{authError}</div>}
 
           <div className="field">
             <label>用户名</label>
             <input
+              className="input"
               required
               minLength={3}
               autoFocus
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="至少 3 位字符"
+              placeholder="输入用户名（至少 3 位）"
             />
           </div>
 
           <div className="field">
             <label>密码</label>
             <input
+              className="input"
               required
               minLength={6}
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="至少 6 位字符"
+              placeholder="输入密码（至少 6 位）"
             />
           </div>
 
@@ -436,6 +510,7 @@ export function App() {
             <div className="field">
               <label>确认密码</label>
               <input
+                className="input"
                 required
                 minLength={6}
                 type="password"
@@ -448,24 +523,25 @@ export function App() {
 
           {authMode === "register" && initialized && (
             <div className="field">
-              <label>Bootstrap Secret（邀请密钥）</label>
+              <label>Bootstrap Secret（入网邀请密钥）</label>
               <input
+                className="input"
                 required
                 type="password"
                 value={bootstrapSecret}
                 onChange={(e) => setBootstrapSecret(e.target.value)}
-                placeholder="服务端 NEXUS_BOOTSTRAP_SECRET"
+                placeholder="服务端安全密钥"
               />
             </div>
           )}
 
-          <button className="auth-submit" type="submit" disabled={submittingAuth}>
+          <button className="btn btn-primary auth-submit" type="submit" disabled={submittingAuth}>
             {submittingAuth
               ? "处理中..."
               : !initialized
                 ? "创建管理员并进入后台"
                 : authMode === "login"
-                  ? "登录"
+                  ? "登录控制台"
                   : "注册并登录"}
           </button>
 
@@ -473,7 +549,7 @@ export function App() {
             <div className="auth-switch">
               {authMode === "login" ? (
                 <>
-                  还没有账号？
+                  需要添加管理员？
                   <button
                     type="button"
                     className="link-btn"
@@ -508,356 +584,583 @@ export function App() {
   }
 
   return (
-    <div className="layout">
-      <div className="topbar">
-        <div className="brand">
-          <h1>Nexus Console</h1>
-          <span className={`pill ${overview ? "" : "offline"}`}>
-            ● {overview ? "服务运行中" : "加载中"}
-          </span>
-        </div>
-
-        <div className="auth-bar">
-          <span className="user-badge">👤 {currentUser.username}</span>
-          <button className="secondary" onClick={() => void loadAll()}>
-            刷新
-          </button>
-          <button className="danger" onClick={() => void handleLogout()}>
-            退出登录
-          </button>
-        </div>
-      </div>
-
-      {error && <div className="error-box">{error}</div>}
-      {notice && <div className="notice">{notice}</div>}
-
-      <div className="kpi-grid">
-        <div className="card">
-          <div className="kpi-label">知识仓库</div>
-          <div className="kpi-value">{overview?.vaults.length ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">已连接设备</div>
-          <div className="kpi-value">
-            {overview ? `${overview.onlineDevices} / ${overview.devices.length}` : "0 / 0"}
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <IconLogo />
+          <div className="sidebar-brand-text">
+            <strong>Nexus Sync</strong>
+            <span>Console v1.0</span>
           </div>
         </div>
-        <div className="card">
-          <div className="kpi-label">私有插件</div>
-          <div className="kpi-value">{overview?.pluginCount ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">存储用量</div>
-          <div className="kpi-value">{formatBytes(overview?.storageBytes ?? 0)}</div>
-        </div>
-      </div>
 
-      <div className="tabs">
-        <button
-          className={`tab-btn ${tab === "overview" ? "active" : ""}`}
-          onClick={() => setTab("overview")}
-        >
-          概览与活动
-        </button>
-        <button
-          className={`tab-btn ${tab === "devices" ? "active" : ""}`}
-          onClick={() => setTab("devices")}
-        >
-          设备管理 ({overview?.devices.length ?? 0})
-        </button>
-        <button
-          className={`tab-btn ${tab === "plugins" ? "active" : ""}`}
-          onClick={() => setTab("plugins")}
-        >
-          私有插件仓库 ({plugins.length})
-        </button>
-        <button
-          className={`tab-btn ${tab === "files" ? "active" : ""}`}
-          onClick={() => setTab("files")}
-        >
-          文件与版本恢复 ({overview?.totalFiles ?? 0})
-        </button>
-        <button
-          className={`tab-btn ${tab === "settings" ? "active" : ""}`}
-          onClick={() => setTab("settings")}
-        >
-          系统设置
-        </button>
-      </div>
+        <nav className="nav-list">
+          <button
+            className={`nav-item ${tab === "overview" ? "active" : ""}`}
+            onClick={() => setTab("overview")}
+          >
+            <span className="nav-item-left">
+              <IconDashboard /> 概览与活动
+            </span>
+          </button>
+          <button
+            className={`nav-item ${tab === "devices" ? "active" : ""}`}
+            onClick={() => setTab("devices")}
+          >
+            <span className="nav-item-left">
+              <IconDevices /> 设备管理
+            </span>
+            <span className="nav-badge">{overview?.devices.length ?? 0}</span>
+          </button>
+          <button
+            className={`nav-item ${tab === "plugins" ? "active" : ""}`}
+            onClick={() => setTab("plugins")}
+          >
+            <span className="nav-item-left">
+              <IconPlugins /> 插件仓库
+            </span>
+            <span className="nav-badge">{plugins.length}</span>
+          </button>
+          <button
+            className={`nav-item ${tab === "files" ? "active" : ""}`}
+            onClick={() => setTab("files")}
+          >
+            <span className="nav-item-left">
+              <IconFiles /> 文件与版本
+            </span>
+            <span className="nav-badge">{overview?.totalFiles ?? 0}</span>
+          </button>
+          <button
+            className={`nav-item ${tab === "settings" ? "active" : ""}`}
+            onClick={() => setTab("settings")}
+          >
+            <span className="nav-item-left">
+              <IconSettings /> 系统设置
+            </span>
+          </button>
+        </nav>
 
-      {tab === "overview" && (
-        <div className="split">
-          <div className="card">
-            <h3 style={{ marginTop: 0 }}>最近同步活动</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>仓库</th>
-                  <th>动作</th>
-                  <th>文件路径</th>
-                  <th>版本</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(overview?.recentActivity ?? []).map((ev) => (
-                  <tr key={ev.seq}>
-                    <td>{ev.vaultId}</td>
-                    <td>{ev.action}</td>
-                    <td>{ev.path}</td>
-                    <td>v{ev.version}</td>
-                  </tr>
-                ))}
-                {(overview?.recentActivity ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={4} style={{ color: "var(--muted)" }}>
-                      暂无同步记录
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+        <div className="sidebar-footer">
+          <div className="user-profile">
+            <div className="avatar">{currentUser.username.slice(0, 1).toUpperCase()}</div>
+            <div className="user-meta">
+              <strong>{currentUser.username}</strong>
+              <span>管理员</span>
+            </div>
+          </div>
+          <button
+            className="btn btn-ghost btn-icon"
+            onClick={() => void handleLogout()}
+            title="退出登录"
+          >
+            <IconLogout />
+          </button>
+        </div>
+      </aside>
+
+      <div className="main-area">
+        <header className="topbar">
+          <div className="page-title-group">
+            <h2>{TAB_TITLES[tab]}</h2>
+            <span className={`status-pill ${overview ? "" : "offline"}`}>
+              <span className="pulse-dot" />
+              {overview ? "服务运行中" : "同步中"}
+            </span>
           </div>
 
-          <div className="card">
-            <h3 style={{ marginTop: 0 }}>仓库与快照备份</h3>
-            {(overview?.vaults ?? []).map((v) => (
-              <div
-                key={v.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "10px 0",
-                  borderBottom: "1px solid var(--border)"
-                }}
-              >
-                <div>
-                  <strong>{v.name}</strong>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>{v.fileCount} 个文件</div>
+          <div className="topbar-actions">
+            <button
+              className="btn btn-secondary btn-icon"
+              onClick={toggleTheme}
+              title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
+            >
+              {theme === "dark" ? <IconSun /> : <IconMoon />}
+            </button>
+            <button className="btn btn-secondary" onClick={() => void loadAll()}>
+              <IconRefresh /> 刷新
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {error && (
+            <div className="alert alert-error">
+              <span>{error}</span>
+              <button className="btn btn-ghost btn-sm" onClick={() => setError("")}>
+                关闭
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="alert alert-info">
+              <span>{notice}</span>
+              <button className="btn btn-ghost btn-sm" onClick={() => setNotice("")}>
+                关闭
+              </button>
+            </div>
+          )}
+
+          {tab === "overview" && (
+            <>
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <div className="kpi-header">
+                    <span className="kpi-label">知识仓库</span>
+                    <span className="kpi-icon indigo">
+                      <IconDatabase />
+                    </span>
+                  </div>
+                  <div className="kpi-value">{overview?.vaults.length ?? 0}</div>
+                  <div className="kpi-sub">共 {overview?.totalFiles ?? 0} 个已同步文件</div>
                 </div>
-                <button className="secondary" onClick={() => void handleCreateBackup(v.id)}>
-                  生成快照备份
-                </button>
+
+                <div className="kpi-card">
+                  <div className="kpi-header">
+                    <span className="kpi-label">在线设备</span>
+                    <span className="kpi-icon green">
+                      <IconDevices />
+                    </span>
+                  </div>
+                  <div className="kpi-value">
+                    {overview ? `${overview.onlineDevices} / ${overview.devices.length}` : "0 / 0"}
+                  </div>
+                  <div className="kpi-sub">WebSocket 实时在线</div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-header">
+                    <span className="kpi-label">私有插件</span>
+                    <span className="kpi-icon purple">
+                      <IconPlugins />
+                    </span>
+                  </div>
+                  <div className="kpi-value">{overview?.pluginCount ?? 0}</div>
+                  <div className="kpi-sub">Ed25519 签名验证分发</div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-header">
+                    <span className="kpi-label">对象存储用量</span>
+                    <span className="kpi-icon amber">
+                      <IconHardDrive />
+                    </span>
+                  </div>
+                  <div className="kpi-value">{formatBytes(overview?.storageBytes ?? 0)}</div>
+                  <div className="kpi-sub">SHA-256 内容寻址去重</div>
+                </div>
               </div>
-            ))}
-            <h4 style={{ marginBottom: 8 }}>历史快照 ({backups.length})</h4>
-            {backups.slice(0, 5).map((b) => (
-              <div key={b.filename} style={{ fontSize: 12, color: "var(--muted)", padding: "4px 0" }}>
-                {b.filename} · {formatBytes(b.sizeBytes)}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
 
-      {tab === "devices" && (
-        <div className="card">
-          <table>
-            <thead>
-              <tr>
-                <th>状态</th>
-                <th>设备名称</th>
-                <th>平台</th>
-                <th>插件版本</th>
-                <th>最后在线</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(overview?.devices ?? []).map((d) => (
-                <tr key={d.id}>
-                  <td>
-                    <span className={`dot ${d.online ? "on" : "off"}`} />
-                    {d.online ? "在线" : "离线"}
-                  </td>
-                  <td>{d.name}</td>
-                  <td>{d.platform}</td>
-                  <td>v{d.pluginVersion}</td>
-                  <td>{new Date(d.lastSeenAt).toLocaleString()}</td>
-                  <td>
-                    <button className="danger" onClick={() => void handleRevokeDevice(d.id)}>
-                      撤销授权
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+              <div className="grid-2">
+                <div className="card">
+                  <div className="card-header">
+                    <div>
+                      <h3 className="card-title">最近同步活动</h3>
+                      <p className="card-desc">来自各端设备的最新文件变更记录</p>
+                    </div>
+                  </div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>仓库</th>
+                          <th>动作</th>
+                          <th>文件路径</th>
+                          <th>版本</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(overview?.recentActivity ?? []).map((ev) => (
+                          <tr key={ev.seq}>
+                            <td>
+                              <span className="tag">{ev.vaultId}</span>
+                            </td>
+                            <td>
+                              <span
+                                className={`tag ${
+                                  ev.action === "delete"
+                                    ? "red"
+                                    : ev.action === "rename"
+                                      ? "amber"
+                                      : "green"
+                                }`}
+                              >
+                                {ev.action}
+                              </span>
+                            </td>
+                            <td className="mono">{ev.path}</td>
+                            <td>
+                              <span className="tag indigo">v{ev.version}</span>
+                            </td>
+                          </tr>
+                        ))}
+                        {(overview?.recentActivity ?? []).length === 0 && (
+                          <tr>
+                            <td colSpan={4} className="empty-state">
+                              暂无同步记录，在 Obsidian 中编辑笔记后这里会实时显示
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
 
-      {tab === "plugins" && (
-        <div className="card">
-          <table>
-            <thead>
-              <tr>
-                <th>插件</th>
-                <th>稳定版</th>
-                <th>仅桌面端</th>
-                <th>平台分发快捷开关</th>
-              </tr>
-            </thead>
-            <tbody>
-              {plugins.map((p) => (
-                <tr key={p.pluginId}>
-                  <td>
-                    <strong>{p.name}</strong>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{p.pluginId}</div>
-                  </td>
-                  <td>{p.activeStableVersion || "-"}</td>
-                  <td>{p.isDesktopOnly ? "是" : "全平台"}</td>
-                  <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {(["macos", "windows", "linux", "android", "ios"] as const).map((plat) => (
-                      <button
-                        key={plat}
-                        className="secondary"
-                        onClick={() => void handleTogglePlatformPolicy(p.pluginId, plat, true)}
-                      >
-                        启用 {plat}
-                      </button>
-                    ))}
-                  </td>
-                </tr>
-              ))}
-              {plugins.length === 0 && (
-                <tr>
-                  <td colSpan={4} style={{ color: "var(--muted)" }}>
-                    暂未发布私有插件，可使用 <code>nexus publish ./your-plugin</code> 发布。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {tab === "files" && (
-        <div className="split">
-          <div className="card">
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12 }}>
-              <h3 style={{ margin: 0 }}>仓库文件</h3>
-              <select
-                value={selectedVault}
-                onChange={(e) => setSelectedVault(e.target.value)}
-              >
-                {(overview?.vaults ?? [{ id: "Nexus", name: "Nexus" }]).map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>路径</th>
-                  <th>版本</th>
-                  <th>大小</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {files.map((f) => (
-                  <tr key={f.fileId}>
-                    <td>{f.path}</td>
-                    <td>v{f.version}</td>
-                    <td>{formatBytes(f.size)}</td>
-                    <td>
-                      <button className="secondary" onClick={() => void loadVersions(f)}>
-                        版本历史
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="card">
-            <h3 style={{ marginTop: 0 }}>
-              {selectedFile ? `版本历史：${selectedFile.path}` : "点击左侧文件查看版本历史"}
-            </h3>
-            {selectedFile && (
-              <table>
-                <thead>
-                  <tr>
-                    <th>版本</th>
-                    <th>时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {versions.map((v) => (
-                    <tr key={v.version}>
-                      <td>v{v.version}</td>
-                      <td>{new Date(v.createdAt).toLocaleString()}</td>
-                      <td>
+                <div className="card">
+                  <div className="card-header">
+                    <div>
+                      <h3 className="card-title">仓库与快照备份</h3>
+                      <p className="card-desc">随时导出可迁移的 .tar.gz 整库归档</p>
+                    </div>
+                  </div>
+                  {(overview?.vaults ?? []).length === 0 ? (
+                    <div className="empty-state">尚未同步任何仓库</div>
+                  ) : (
+                    (overview?.vaults ?? []).map((v) => (
+                      <div className="vault-row" key={v.id}>
+                        <div>
+                          <strong>{v.name}</strong>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            {v.fileCount} 个活跃文件
+                          </div>
+                        </div>
                         <button
-                          className="secondary"
-                          onClick={() => void handleRestoreVersion(selectedFile, v.version)}
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleCreateBackup(v.id)}
                         >
-                          恢复此版本
+                          生成快照
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
-      )}
+                      </div>
+                    ))
+                  )}
 
-      {tab === "settings" && (
-        <div className="card" style={{ maxWidth: 640 }}>
-          <h3 style={{ marginTop: 0 }}>安全与入网密钥 (Bootstrap Secret)</h3>
-          <p style={{ fontSize: 13, color: "var(--muted)", marginTop: 0 }}>
-            用于新设备首次绑定（Obsidian 插件注册设备）以及后台注册新管理员账号。修改后立即持久化生效，无需重启服务，也不会断开已连接的设备。
-          </p>
-          <form onSubmit={(e) => void handleSaveBootstrapSecret(e)}>
-            <div className="field">
-              <label>当前 Bootstrap Secret</label>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  required
-                  minLength={6}
-                  type={showSecret ? "text" : "password"}
-                  value={adminBootstrapSecret}
-                  onChange={(e) => setAdminBootstrapSecret(e.target.value)}
-                  placeholder="至少 6 位字符"
-                  style={{ flex: 1 }}
-                />
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setShowSecret((s) => !s)}
-                >
-                  {showSecret ? "隐藏" : "显示"}
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => void handleCopySecret()}
-                >
-                  复制
-                </button>
+                  <div style={{ marginTop: 18 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>
+                      历史快照 ({backups.length})
+                    </div>
+                    {backups.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>暂无快照文件</div>
+                    ) : (
+                      backups.slice(0, 5).map((b) => (
+                        <div
+                          key={b.filename}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            fontSize: 12,
+                            color: "var(--text-muted)",
+                            padding: "5px 0",
+                            borderBottom: "1px dashed var(--border)"
+                          }}
+                        >
+                          <span className="mono">{b.filename}</span>
+                          <span>{formatBytes(b.sizeBytes)}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === "devices" && (
+            <div className="device-grid">
+              {(overview?.devices ?? []).map((d) => (
+                <div className="device-card" key={d.id}>
+                  <div className="device-card-top">
+                    <div>
+                      <strong style={{ fontSize: 15 }}>{d.name}</strong>
+                      <div style={{ marginTop: 6, display: "flex", gap: 6 }}>
+                        <span className={`tag ${d.online ? "green" : ""}`}>
+                          {d.online ? "● 在线" : "○ 离线"}
+                        </span>
+                        <span className="tag indigo">
+                          {PLATFORM_LABELS[d.platform] ?? d.platform}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="tag">v{d.pluginVersion}</span>
+                  </div>
+                  <div className="device-card-meta">
+                    <span className="mono">ID: {d.id.slice(0, 14)}...</span>
+                    <span>最后活跃：{new Date(d.lastSeenAt).toLocaleString()}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleRevokeDevice(d.id)}
+                    >
+                      撤销设备授权
+                    </button>
+                  </div>
+                </div>
+              ))}
+              {(overview?.devices ?? []).length === 0 && (
+                <div className="card empty-state" style={{ gridColumn: "1 / -1" }}>
+                  暂无已连接设备，请在 Obsidian 的 Nexus Sync 插件中注册设备
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "plugins" && (
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">已发布的私有插件</h3>
+                  <p className="card-desc">
+                    通过 <code className="mono">nexus publish ./plugin-dir</code> 本地签名并推送到所有在线设备
+                  </p>
+                </div>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>插件信息</th>
+                      <th>稳定版本</th>
+                      <th>平台支持</th>
+                      <th>按平台分发策略</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {plugins.map((p) => (
+                      <tr key={p.pluginId}>
+                        <td>
+                          <strong>{p.name}</strong>
+                          <div className="mono" style={{ color: "var(--text-muted)" }}>
+                            {p.pluginId}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="tag indigo">
+                            {p.activeStableVersion ? `v${p.activeStableVersion}` : "-"}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`tag ${p.isDesktopOnly ? "amber" : "green"}`}>
+                            {p.isDesktopOnly ? "仅桌面端" : "全平台"}
+                          </span>
+                        </td>
+                        <td>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {(["macos", "windows", "linux", "android", "ios"] as const).map(
+                              (plat) => (
+                                <button
+                                  key={plat}
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() =>
+                                    void handleTogglePlatformPolicy(p.pluginId, plat, true)
+                                  }
+                                >
+                                  {PLATFORM_LABELS[plat]}
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {plugins.length === 0 && (
+                      <tr>
+                        <td colSpan={4} className="empty-state">
+                          私有插件仓库还是空的，用 <code>nexus keygen</code> 和{" "}
+                          <code>nexus publish</code> 发布你的第一个自研插件吧！
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
-            <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
-              <button type="submit" disabled={savingSettings}>
-                {savingSettings ? "保存中..." : "保存新密钥"}
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                onClick={handleGenerateRandomSecret}
-              >
-                随机生成强密钥
-              </button>
+          )}
+
+          {tab === "files" && (
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h3 className="card-title">仓库文件浏览</h3>
+                    <p className="card-desc">共 {filteredFiles.length} 个文件</p>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="input"
+                      placeholder="搜索文件路径..."
+                      value={fileQuery}
+                      onChange={(e) => setFileQuery(e.target.value)}
+                      style={{ width: 170, height: 34 }}
+                    />
+                    <select
+                      className="select"
+                      style={{ height: 34 }}
+                      value={selectedVault}
+                      onChange={(e) => setSelectedVault(e.target.value)}
+                    >
+                      {(overview?.vaults ?? [{ id: "Nexus", name: "Nexus" }]).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>文件路径</th>
+                        <th>版本</th>
+                        <th>大小</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredFiles.map((f) => (
+                        <tr key={f.fileId}>
+                          <td className="mono">{f.path}</td>
+                          <td>
+                            <span className="tag indigo">v{f.version}</span>
+                          </td>
+                          <td>{formatBytes(f.size)}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <button
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void loadVersions(f)}
+                            >
+                              版本历史
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredFiles.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="empty-state">
+                            未找到匹配的文件
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h3 className="card-title">
+                      {selectedFile ? "历史版本" : "版本恢复面板"}
+                    </h3>
+                    <p className="card-desc mono">
+                      {selectedFile ? selectedFile.path : "点击左侧任意文件的「版本历史」查看快照"}
+                    </p>
+                  </div>
+                </div>
+                {selectedFile ? (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>版本</th>
+                          <th>保存时间</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {versions.map((v) => (
+                          <tr key={v.version}>
+                            <td>
+                              <span className="tag indigo">v{v.version}</span>
+                            </td>
+                            <td>{new Date(v.createdAt).toLocaleString()}</td>
+                            <td style={{ textAlign: "right" }}>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => void handleRestoreVersion(selectedFile, v.version)}
+                              >
+                                恢复此版本
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="empty-state">可随时将任意笔记恢复到历史版本并推送到所有设备</div>
+                )}
+              </div>
             </div>
-          </form>
-        </div>
-      )}
+          )}
+
+          {tab === "settings" && (
+            <div className="card" style={{ maxWidth: 660 }}>
+              <div className="card-header">
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <span className="kpi-icon indigo">
+                    <IconShield />
+                  </span>
+                  <div>
+                    <h3 className="card-title">入网安全密钥 (Bootstrap Secret)</h3>
+                    <p className="card-desc">
+                      用于新设备首次注册与新管理员注册；修改后立即持久化生效，无需重启服务。
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleSaveBootstrapSecret(e)}>
+                <div className="field">
+                  <label>当前 Bootstrap Secret</label>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="input mono"
+                      required
+                      minLength={6}
+                      type={showSecret ? "text" : "password"}
+                      value={adminBootstrapSecret}
+                      onChange={(e) => setAdminBootstrapSecret(e.target.value)}
+                      placeholder="至少 6 位字符"
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setShowSecret((s) => !s)}
+                    >
+                      {showSecret ? "隐藏" : "显示"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => void handleCopySecret()}
+                    >
+                      复制
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={savingSettings}
+                  >
+                    {savingSettings ? "保存中..." : "保存新密钥"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleGenerateRandomSecret}
+                  >
+                    随机生成高强度密钥
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
