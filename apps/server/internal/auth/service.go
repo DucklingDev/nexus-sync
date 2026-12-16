@@ -162,6 +162,15 @@ func (s *Service) TouchLastSeen(ctx context.Context, deviceID string) error {
 	return err
 }
 
+func (s *Service) UpdateDevicePluginVersion(ctx context.Context, deviceID, pluginVersion string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if pluginVersion == "" {
+		return s.TouchLastSeen(ctx, deviceID)
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE devices SET plugin_version = ?, last_seen_at = ? WHERE id = ?`, pluginVersion, now, deviceID)
+	return err
+}
+
 func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE devices SET revoked = 1 WHERE id = ?`, deviceID)
 	return err

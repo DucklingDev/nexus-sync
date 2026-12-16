@@ -181,7 +181,11 @@ func (h *Hub) readLoop(c *client) {
 		case "ping":
 			h.enqueueJSON(c, "pong", map[string]any{"serverTime": time.Now().UTC().Format(time.RFC3339)})
 		case "hello":
-			_ = h.authSvc.TouchLastSeen(context.Background(), c.deviceID)
+			var hello struct {
+				PluginVersion string `json:"pluginVersion"`
+			}
+			_ = json.Unmarshal(msg.Payload, &hello)
+			_ = h.authSvc.UpdateDevicePluginVersion(context.Background(), c.deviceID, hello.PluginVersion)
 		}
 	}
 }
