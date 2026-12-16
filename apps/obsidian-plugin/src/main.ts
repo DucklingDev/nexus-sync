@@ -99,7 +99,17 @@ export default class NexusSyncPlugin extends Plugin {
       onMessage: (msg) => {
         if (msg.type === "sync.change" && msg.payload) {
           const payload = msg.payload as WSSyncChangePayload;
-          void this.syncEngine?.handleRealtimeEvent(payload.event);
+          void this.syncEngine?.handleRealtimeEvent(payload.event).then(() => {
+            const p = payload.event?.path ?? "";
+            const m = p.match(/^__env\/global\/nexus-data\/([^/]+)\/([^/]+)\.json$/);
+            if (m && this.sdk) {
+              this.sdk.events.emit("storage:changed", {
+                namespace: m[1],
+                key: m[2],
+                action: payload.event.deleted ? "delete" : "set"
+              });
+            }
+          });
         } else if (msg.type === "plugin.update" && this.settings.autoSyncPlugins) {
           void this.reconcilePlugins();
         }
