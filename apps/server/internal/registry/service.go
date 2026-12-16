@@ -86,19 +86,21 @@ func (s *Service) Blobs() *storage.BlobStore {
 }
 
 type PluginSummary struct {
-	PluginID            string `json:"pluginId"`
-	Name                string `json:"name"`
-	Description         string `json:"description"`
-	Author              string `json:"author"`
-	IsDesktopOnly       bool   `json:"isDesktopOnly"`
-	ActiveStableVersion string `json:"activeStableVersion"`
-	ActiveDevVersion    string `json:"activeDevVersion"`
-	UpdatedAt           string `json:"updatedAt"`
+	PluginID            string          `json:"pluginId"`
+	Name                string          `json:"name"`
+	Description         string          `json:"description"`
+	Author              string          `json:"author"`
+	IsDesktopOnly       bool            `json:"isDesktopOnly"`
+	GlobalEnabled       bool            `json:"globalEnabled"`
+	ActiveStableVersion string          `json:"activeStableVersion"`
+	ActiveDevVersion    string          `json:"activeDevVersion"`
+	DevicePolicies      map[string]bool `json:"devicePolicies"`
+	UpdatedAt           string          `json:"updatedAt"`
 }
 
 func (s *Service) ListPlugins(ctx context.Context) ([]PluginSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT plugin_id, name, description, author, is_desktop_only, active_stable_version, active_dev_version, updated_at
+		SELECT plugin_id, name, description, author, is_desktop_only, global_enabled, active_stable_version, active_dev_version, updated_at
 		FROM plugins
 		ORDER BY plugin_id ASC
 	`)
@@ -110,14 +112,74 @@ func (s *Service) ListPlugins(ctx context.Context) ([]PluginSummary, error) {
 	out := make([]PluginSummary, 0)
 	for rows.Next() {
 		var p PluginSummary
-		var desktopInt int
-		if err := rows.Scan(&p.PluginID, &p.Name, &p.Description, &p.Author, &desktopInt, &p.ActiveStableVersion, &p.ActiveDevVersion, &p.UpdatedAt); err != nil {
+		var desktopInt, globalInt int
+		if err := rows.Scan(&p.PluginID, &p.Name, &p.Description, &p.Author, &desktopInt, &globalInt, &p.ActiveStableVersion, &p.ActiveDevVersion, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.IsDesktopOnly = desktopInt != 0
+		p.GlobalEnabled = globalInt != 0
+		p.DevicePolicies = make(map[string]bool)
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Attach per-device overrides
+	polRows, err := s.db.QueryContext(ctx, `SELECT plugin_id, device_id, enabled FROM plugin_device_policies`)
+	if err == nil {
+		defer polRows.Close()
+		byPlugin := make(map[string]int, len(out))
+		for i := range out {
+			byPlugin[out[i].PluginID] = i
+		}
+		for polRows.Next() {
+			var pid, did string
+			var en int
+			if err := polRows.Scan(&pid, &did, &en); err == nil {
+				if idx, ok := byPlugin[pid]; ok {
+					out[idx].DevicePolicies[did] = en != 0
+				}
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func (s *Service) SetGlobalEnabled(ctx context.Context, pluginID string, enabled bool) error {
+	if !isValidPluginID(pluginID) {
+		return ErrInvalidPluginID
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE plugins SET global_enabled = ?, updated_at = ? WHERE plugin_id = ?
+	`, boolToInt(enabled), now, pluginID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrReleaseNotFound
+	}
+	return nil
+}
+
+func (s *Service) SetDevicePolicy(ctx context.Context, pluginID, deviceID string, enabled bool) error {
+	if !isValidPluginID(pluginID) {
+		return ErrInvalidPluginID
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return errors.New("deviceId is required")
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO plugin_device_policies (plugin_id, device_id, enabled, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(plugin_id, device_id) DO UPDATE SET
+			enabled = excluded.enabled,
+			updated_at = excluded.updated_at
+	`, pluginID, deviceID, boolToInt(enabled), now)
+	return err
 }
 
 func (s *Service) Publish(ctx context.Context, input PublishInput) (*ReleaseMeta, error) {
@@ -317,42 +379,52 @@ func (s *Service) GetRelease(ctx context.Context, pluginID, version string) (*Re
 }
 
 func (s *Service) DesiredForPlatform(ctx context.Context, platform string) ([]DesiredPluginState, error) {
+	return s.DesiredForDevice(ctx, "", platform)
+}
+
+func (s *Service) DesiredForDevice(ctx context.Context, deviceID, platform string) ([]DesiredPluginState, error) {
 	isMobile := platform == "android" || platform == "ios"
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT p.plugin_id, p.is_desktop_only, p.active_stable_version, p.active_dev_version, p.allow_downgrade,
-		       pol.enabled, pol.pinned_version, pol.channel
+		SELECT p.plugin_id, p.is_desktop_only, p.global_enabled, p.active_stable_version, p.active_dev_version, p.allow_downgrade,
+		       pol.enabled, pol.pinned_version, pol.channel,
+		       dpol.enabled
 		FROM plugins p
 		LEFT JOIN plugin_policies pol ON pol.plugin_id = p.plugin_id AND pol.platform = ?
+		LEFT JOIN plugin_device_policies dpol ON dpol.plugin_id = p.plugin_id AND dpol.device_id = ?
 		ORDER BY p.plugin_id ASC
-	`, platform)
+	`, platform, deviceID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	type rowData struct {
-		pluginID       string
-		desktopOnly    bool
-		stableVer      string
-		devVer         string
-		allowDowngrade bool
-		hasPolicy      bool
-		policyEnabled  bool
-		pinnedVer      string
-		channel        string
+		pluginID         string
+		desktopOnly      bool
+		globalEnabled    bool
+		stableVer        string
+		devVer           string
+		allowDowngrade   bool
+		hasPolicy        bool
+		policyEnabled    bool
+		pinnedVer        string
+		channel          string
+		hasDevicePolicy  bool
+		devicePolicyOn   bool
 	}
 
 	var items []rowData
 	for rows.Next() {
 		var rd rowData
-		var desktopInt, downgradeInt int
-		var polEnabled sql.NullInt64
+		var desktopInt, globalInt, downgradeInt int
+		var polEnabled, devPolEnabled sql.NullInt64
 		var polPinned, polChannel sql.NullString
-		if err := rows.Scan(&rd.pluginID, &desktopInt, &rd.stableVer, &rd.devVer, &downgradeInt, &polEnabled, &polPinned, &polChannel); err != nil {
+		if err := rows.Scan(&rd.pluginID, &desktopInt, &globalInt, &rd.stableVer, &rd.devVer, &downgradeInt, &polEnabled, &polPinned, &polChannel, &devPolEnabled); err != nil {
 			return nil, err
 		}
 		rd.desktopOnly = desktopInt != 0
+		rd.globalEnabled = globalInt != 0
 		rd.allowDowngrade = downgradeInt != 0
 		rd.hasPolicy = polEnabled.Valid
 		rd.policyEnabled = !polEnabled.Valid || polEnabled.Int64 != 0
@@ -361,6 +433,8 @@ func (s *Service) DesiredForPlatform(ctx context.Context, platform string) ([]De
 		if polChannel.Valid && polChannel.String != "" {
 			rd.channel = polChannel.String
 		}
+		rd.hasDevicePolicy = devPolEnabled.Valid
+		rd.devicePolicyOn = !devPolEnabled.Valid || devPolEnabled.Int64 != 0
 		items = append(items, rd)
 	}
 	if err := rows.Err(); err != nil {
@@ -369,8 +443,11 @@ func (s *Service) DesiredForPlatform(ctx context.Context, platform string) ([]De
 
 	result := make([]DesiredPluginState, 0, len(items))
 	for _, it := range items {
-		// Platform compatibility check or explicit policy disable
-		if (isMobile && it.desktopOnly) || (it.hasPolicy && !it.policyEnabled) {
+		// Global kill-switch, platform compatibility check, per-device toggle, or platform policy disable
+		if !it.globalEnabled ||
+			(isMobile && it.desktopOnly) ||
+			(it.hasDevicePolicy && !it.devicePolicyOn) ||
+			(it.hasPolicy && !it.policyEnabled) {
 			result = append(result, DesiredPluginState{
 				PluginID: it.pluginID,
 				Action:   "uninstall",

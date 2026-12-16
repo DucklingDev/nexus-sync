@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS plugins (
 	description TEXT NOT NULL DEFAULT '',
 	author TEXT NOT NULL DEFAULT '',
 	is_desktop_only INTEGER NOT NULL DEFAULT 0,
+	global_enabled INTEGER NOT NULL DEFAULT 1,
 	active_stable_version TEXT NOT NULL DEFAULT '',
 	active_dev_version TEXT NOT NULL DEFAULT '',
 	allow_downgrade INTEGER NOT NULL DEFAULT 0,
@@ -121,6 +122,15 @@ CREATE TABLE IF NOT EXISTS plugin_policies (
 	channel TEXT NOT NULL DEFAULT 'stable',
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY (plugin_id, platform),
+	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_device_policies (
+	plugin_id TEXT NOT NULL,
+	device_id TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (plugin_id, device_id),
 	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
 );
 
@@ -179,6 +189,9 @@ func Open(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+
+	// Safe incremental migration for existing databases created before global_enabled was added.
+	_, _ = db.Exec(`ALTER TABLE plugins ADD COLUMN global_enabled INTEGER NOT NULL DEFAULT 1;`)
 
 	return db, nil
 }

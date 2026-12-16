@@ -239,4 +239,53 @@ func TestPluginZipUploadAutoSignAndBroadcast(t *testing.T) {
 	if err := json.Unmarshal(rawMsg, &msg); err != nil || msg.Type != "plugin.update" {
 		t.Fatalf("expected plugin.update broadcast, got %q", msg.Type)
 	}
+
+	// Register a second device (Mac) to verify global toggle & per-device policy
+	mac := registerTestDevice(t, srv.URL, "Mac mini M4", "macos")
+	getDesired := func(token string) string {
+		r, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/registry/desired", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		res, _ := http.DefaultClient.Do(r)
+		defer res.Body.Close()
+		var out struct {
+			Plugins []registry.DesiredPluginState `json:"plugins"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		if len(out.Plugins) == 0 {
+			return ""
+		}
+		return out.Plugins[0].Action
+	}
+
+	// Both devices default to install
+	if getDesired(mac.Token) != "install" || getDesired(phone.Token) != "install" {
+		t.Fatalf("expected both devices to install initially")
+	}
+
+	// Disable globally -> BOTH devices receive uninstall
+	offBody, _ := json.Marshal(map[string]bool{"enabled": false})
+	offReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/registry/plugins/nexus-bookmarks/toggle", bytes.NewReader(offBody))
+	offReq.Header.Set("X-Nexus-Publish-Secret", "publish-secret")
+	offResp, _ := http.DefaultClient.Do(offReq)
+	_ = offResp.Body.Close()
+	if getDesired(mac.Token) != "uninstall" || getDesired(phone.Token) != "uninstall" {
+		t.Fatalf("expected both devices to uninstall when globally disabled")
+	}
+
+	// Re-enable globally, then disable only for phone -> Mac installs, Phone uninstalls
+	onBody, _ := json.Marshal(map[string]bool{"enabled": true})
+	onReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/registry/plugins/nexus-bookmarks/toggle", bytes.NewReader(onBody))
+	onReq.Header.Set("X-Nexus-Publish-Secret", "publish-secret")
+	onResp, _ := http.DefaultClient.Do(onReq)
+	_ = onResp.Body.Close()
+
+	devOffBody, _ := json.Marshal(map[string]any{"deviceId": phone.Device.ID, "enabled": false})
+	devOffReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/registry/plugins/nexus-bookmarks/device-policy", bytes.NewReader(devOffBody))
+	devOffReq.Header.Set("X-Nexus-Publish-Secret", "publish-secret")
+	devOffResp, _ := http.DefaultClient.Do(devOffReq)
+	_ = devOffResp.Body.Close()
+
+	if getDesired(mac.Token) != "install" || getDesired(phone.Token) != "uninstall" {
+		t.Fatalf("expected mac=install and phone=uninstall with per-device policy")
+	}
 }

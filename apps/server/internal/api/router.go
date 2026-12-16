@@ -89,6 +89,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/upload-zip", s.handleUploadPluginZip)
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/rollback", s.handleRollbackPlugin)
 	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/policy", s.handleSetPluginPolicy)
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/toggle", s.handleTogglePluginGlobal)
+	s.mux.HandleFunc("POST /api/v1/registry/plugins/{pluginId}/device-policy", s.handleSetPluginDevicePolicy)
 	s.mux.HandleFunc("GET /api/v1/registry/desired", s.handleDesiredPlugins)
 	s.mux.HandleFunc("GET /api/v1/registry/blobs/{sha256}", s.handleGetRegistryBlob)
 
@@ -494,6 +496,55 @@ func (s *Server) handleSetPluginPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true})
 }
 
+func (s *Server) handleTogglePluginGlobal(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "admin login or publish secret required")
+		return
+	}
+	pluginID := r.PathValue("pluginId")
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := s.registrySvc.SetGlobalEnabled(r.Context(), pluginID, req.Enabled); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": pluginID,
+		"action":   "policy",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "globalEnabled": req.Enabled})
+}
+
+func (s *Server) handleSetPluginDevicePolicy(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusForbidden, "admin login or publish secret required")
+		return
+	}
+	pluginID := r.PathValue("pluginId")
+	var req struct {
+		DeviceID string `json:"deviceId"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := s.registrySvc.SetDevicePolicy(r.Context(), pluginID, req.DeviceID, req.Enabled); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.BroadcastExcept("", "plugin.update", map[string]any{
+		"pluginId": pluginID,
+		"action":   "policy",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "deviceId": req.DeviceID, "enabled": req.Enabled})
+}
+
 func (s *Server) handleDesiredPlugins(w http.ResponseWriter, r *http.Request) {
 	device, err := s.authenticateRequest(r)
 	if err != nil {
@@ -504,7 +555,7 @@ func (s *Server) handleDesiredPlugins(w http.ResponseWriter, r *http.Request) {
 	if platform == "" {
 		platform = device.Platform
 	}
-	desired, err := s.registrySvc.DesiredForPlatform(r.Context(), platform)
+	desired, err := s.registrySvc.DesiredForDevice(r.Context(), device.ID, platform)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to compute desired plugins")
 		return
