@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
@@ -177,5 +179,64 @@ func TestPluginRegistryPublishVerifyRollbackAndPlatformPolicy(t *testing.T) {
 	macAfterRollback := checkDesired(mac.Token)
 	if len(macAfterRollback) != 1 || macAfterRollback[0].Release.Version != "0.1.0" || !macAfterRollback[0].AllowDowngrade {
 		t.Fatalf("expected rollback to v0.1.0 with allowDowngrade=true, got %+v", macAfterRollback)
+	}
+}
+
+func TestPluginZipUploadAutoSignAndBroadcast(t *testing.T) {
+	srv, _ := newTestServer(t)
+	phone := registerTestDevice(t, srv.URL, "vivo X200s", "android")
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws?token=" + phone.Token
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, _ = conn.ReadMessage() // welcome
+
+	// Create in-memory zip archive with nested folder (like macOS Finder compress)
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	addEntry := func(name, content string) {
+		w, _ := zw.Create(name)
+		_, _ = w.Write([]byte(content))
+	}
+	addEntry("nexus-bookmarks/manifest.json", `{"id":"nexus-bookmarks","name":"Nexus Bookmarks","version":"1.0.0","isDesktopOnly":false}`)
+	addEntry("nexus-bookmarks/main.js", `console.log("nexus-bookmarks v1.0.0");`)
+	addEntry("nexus-bookmarks/styles.css", `.nb-root { color: inherit; }`)
+	_ = zw.Close()
+
+	var formBuf bytes.Buffer
+	mw := multipart.NewWriter(&formBuf)
+	fw, _ := mw.CreateFormFile("file", "nexus-bookmarks-1.0.0.zip")
+	_, _ = fw.Write(zipBuf.Bytes())
+	_ = mw.WriteField("channel", "stable")
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/registry/plugins/upload-zip", &formBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Nexus-Publish-Secret", "publish-secret")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload-zip failed: err=%v status=%v", err, resp.StatusCode)
+	}
+	var rel registry.ReleaseMeta
+	_ = json.NewDecoder(resp.Body).Decode(&rel)
+	_ = resp.Body.Close()
+
+	if rel.PluginID != "nexus-bookmarks" || rel.Version != "1.0.0" || rel.SignatureEd25519 == "" || rel.PublicKeyEd25519 == "" {
+		t.Fatalf("unexpected release meta: %+v", rel)
+	}
+
+	// Phone receives real-time WS push automatically!
+	_, rawMsg, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("phone did not receive plugin.update broadcast: %v", err)
+	}
+	var msg ws.Message
+	if err := json.Unmarshal(rawMsg, &msg); err != nil || msg.Type != "plugin.update" {
+		t.Fatalf("expected plugin.update broadcast, got %q", msg.Type)
 	}
 }
