@@ -1,5 +1,5 @@
 import type { WSSyncChangePayload } from "@nexus/protocol";
-import type { NexusSDK } from "@nexus/sdk";
+import type { NexusSDK, NexusFileCache } from "@nexus/sdk";
 import { Notice, Platform, Plugin, TFile, TFolder } from "obsidian";
 import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "./config/env-sync";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
@@ -78,7 +78,7 @@ export default class NexusSyncPlugin extends Plugin {
         }
       }
     });
-    window.__NEXUS_SDK__ = this.sdk;
+    this.publishSDK();
 
     this.wsClient = new NexusWSClient({
       getServerUrl: () => this.settings.serverUrl,
@@ -157,9 +157,9 @@ export default class NexusSyncPlugin extends Plugin {
       callback: () => void this.restoreCompleteEnvironment()
     });
 
-    if (this.settings.autoConnect && this.settings.deviceToken) {
-      this.wsClient.connect();
-    }
+    this.app.workspace.onLayoutReady(()=>{
+      if (window.__NEXUS_SDK__===this.sdk && this.settings.autoConnect && this.settings.deviceToken) this.wsClient.connect();
+    });
   }
 
   onunload(): void {
@@ -170,6 +170,26 @@ export default class NexusSyncPlugin extends Plugin {
       delete window.__NEXUS_SDK__;
     }
     this.wsClient?.disconnect();
+  }
+
+  private deferPolicy?: (path:string)=>boolean;
+
+  private publishSDK(): void {
+    const engine = () => {
+      if (!this.syncEngine || window.__NEXUS_SDK__ !== this.sdk) throw Error("请先连接 Nexus Sync");
+      return this.syncEngine;
+    };
+    const fileCache:NexusFileCache = {
+      register:fn=>{
+        this.deferPolicy=fn;
+        return ()=>{if(this.deferPolicy===fn)this.deferPolicy=undefined};
+      },
+      list:()=>engine().cacheFiles(),
+      download:path=>engine().download(path),
+      release:paths=>engine().release(paths)
+    };
+    window.__NEXUS_SDK__ = Object.assign(this.sdk,{fileCache});
+    window.dispatchEvent(new Event("nexus-sdk-ready"));
   }
 
   private initSyncEngine(): void {
@@ -192,6 +212,10 @@ export default class NexusSyncPlugin extends Plugin {
       deviceName: this.settings.deviceName || "Obsidian Device",
       vaultFs: this.vaultFs,
       store: this.syncStore,
+      deferContent:path=>this.deferPolicy?.(path)??false,
+      activeFiles:()=>this.httpClient.activeFiles(vaultId),
+      onCacheChange:()=>this.sdk?.events.emit("cache:changed",{}),
+      onCacheCollision:path=>{new Notice("本地文件与仅云端附件重名，请先修改本地文件名："+path)},
       transport: syncTransport,
       envMapper,
       isE2EEEnabled: () => Boolean(this.settings.e2eePassphrase.trim()),
@@ -275,6 +299,7 @@ export default class NexusSyncPlugin extends Plugin {
     if (!this.syncEngine || !this.settings.deviceToken) return;
     try {
       await this.syncEngine.syncAll();
+      this.sdk.events.emit("sync:complete",{});
     } catch (err) {
       console.error("[Nexus Sync] syncAll failed:", err);
     }
@@ -344,7 +369,7 @@ export default class NexusSyncPlugin extends Plugin {
         }
       }
     });
-    window.__NEXUS_SDK__ = this.sdk;
+    this.publishSDK();
     this.reconnect();
   }
 

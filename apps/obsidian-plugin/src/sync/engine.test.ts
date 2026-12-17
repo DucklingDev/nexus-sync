@@ -525,3 +525,73 @@ describe("SyncEngine (V0.2)", () => {
     expect(await macFs.folderExists("未命名")).toBe(false);
   });
 });
+
+describe("deferred content",()=>{
+  async function pair(){
+    const server=new InMemoryServer();
+    const macFs=new VaultFileSystem(new InMemoryAdapter());
+    const mac=new SyncEngine({vaultId:"Nexus",deviceName:"mac",deviceId:"mac",vaultFs:macFs,store:new MemorySyncStateStore(),transport:server.forDevice("mac")});
+    const fs=new VaultFileSystem(new InMemoryAdapter()),store=new MemorySyncStateStore();
+    const transport=server.forDevice("phone");
+    const reads:string[]=[];
+    transport.getBlob=async(v,h)=>{reads.push(h);return server.getBlob(v,h)};
+    let lazy=true;
+    const start=()=>new SyncEngine({vaultId:"Nexus",deviceId:"phone",deviceName:"phone",vaultFs:fs,store,transport,
+      deferContent:p=>lazy&&p.endsWith(".jpg"),activeFiles:async()=>[...server["files"].values()]});
+    await macFs.writeBinary("a.jpg",enc("photo"));
+    await macFs.writeBinary("note.md",enc("![[a.jpg]]"));
+    await mac.syncAll();
+    const phone=start();await phone.syncAll();
+    return {mac,macFs,fs,store,phone,start,reads,transport,full:()=>{lazy=false}};
+  }
+  it("only fetches notes, downloads once and survives eviction, restart and late deletes",async()=>{
+    const {mac,macFs,fs,store,phone,start,reads}=await pair();
+    expect(reads.length).toBe(1);
+    expect(await fs.exists("a.jpg")).toBe(false);
+    await Promise.all([phone.download("a.jpg"),phone.download("a.jpg")]);
+    expect(reads.length).toBe(2);
+    expect(await phone.release(["a.jpg","note.md"])).toEqual(["a.jpg"]);
+    const fresh=start();
+    await fresh.enqueueDelete("a.jpg",true);
+    await store.enqueueOp({id:"late",kind:"delete",path:"a.jpg",createdAt:1});
+    await fresh.syncAll();await mac.syncAll();
+    expect(await fs.exists("a.jpg")).toBe(false);
+    expect(dec(await macFs.readBinary("a.jpg"))).toBe("photo");
+    await fresh.download("a.jpg");
+    await fs.writeBinary("a.jpg",enc("local"));
+    expect(await fresh.release(["a.jpg"])).toEqual([]);
+    expect(dec(await fs.readBinary("a.jpg"))).toBe("local");
+  });
+  it("tracks updates, rejects corrupt bytes, and restores the latest content in full mode",async()=>{
+    const {mac,macFs,fs,phone,full,transport}=await pair();
+    await macFs.writeBinary("a.jpg",enc("v2"));await mac.syncAll();await phone.syncAll();
+    const get=transport.getBlob;transport.getBlob=async()=>enc("bad");
+    await expect(phone.download("a.jpg")).rejects.toThrow();
+    expect(await fs.exists("a.jpg")).toBe(false);
+    transport.getBlob=get;full();await phone.syncAll();
+    expect(dec(await fs.readBinary("a.jpg"))).toBe("v2");
+  });
+  it("does not evict a changed server version or overwrite an uncached namesake",async()=>{
+    const {mac,macFs,phone,fs,store}=await pair();
+    await fs.writeBinary("a.jpg",enc("different"));
+    await phone.syncAll();await mac.syncAll();
+    expect(dec(await macFs.readBinary("a.jpg"))).toBe("photo");
+    expect(dec(await fs.readBinary("a.jpg"))).toBe("different");
+    await fs.remove("a.jpg");
+    await phone.download("a.jpg");
+    await store.enqueueOp({id:"pending",kind:"upsert",path:"a.jpg",createdAt:2});
+    expect(await phone.release(["a.jpg"])).toEqual([]);
+    await store.removeOp("pending");
+    await macFs.writeBinary("a.jpg",enc("cloud update"));await mac.syncAll();
+    expect(await phone.release(["a.jpg"])).toEqual([]);
+    expect(dec(await fs.readBinary("a.jpg"))).toBe("photo");
+  });
+  it("applies cloud-only rename and delete without downloading",async()=>{
+    const {mac,macFs,phone,reads}=await pair();
+    await macFs.rename("a.jpg","b.jpg");await mac.enqueueRename("a.jpg","b.jpg");await mac.flushOutbox();await phone.syncAll();
+    expect(await phone.cacheFiles()).toContainEqual(expect.objectContaining({path:"b.jpg",deferred:true}));
+    await macFs.remove("b.jpg");await mac.syncAll();await phone.syncAll();
+    expect((await phone.cacheFiles()).some(f=>f.path.endsWith(".jpg"))).toBe(false);
+    expect(reads).toHaveLength(1);
+  });
+});
