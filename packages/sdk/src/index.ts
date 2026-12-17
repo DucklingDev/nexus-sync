@@ -39,7 +39,20 @@ export interface NexusLoggerAPI {
   error(pluginId: string, message: string, meta?: unknown): void;
 }
 
+export interface NexusCacheFile {
+  path: string;
+  size: number;
+  deferred: boolean;
+  cachedAt?: number;
+}
+export interface NexusFileCache {
+  register(shouldDefer: (path: string) => boolean): () => void;
+  list(): Promise<NexusCacheFile[]>;
+  download(path: string): Promise<void>;
+  release(paths: string[]): Promise<string[]>;
+}
 export interface NexusSDK {
+  readonly fileCache?: NexusFileCache;
   readonly version: string;
   readonly storage: NexusStorageAPI;
   readonly events: NexusEventBus;

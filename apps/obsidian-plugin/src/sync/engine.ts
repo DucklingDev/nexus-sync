@@ -22,6 +22,10 @@ export interface SyncEngineOptions {
   isE2EEEnabled?: () => boolean;
   excludePrefixes?: string[];
   bulkDeleteThreshold?: number;
+  deferContent?: (path: string) => boolean;
+  activeFiles?: () => Promise<RemoteFileRecord[]>;
+  onCacheChange?: () => void;
+  onCacheCollision?: (path:string)=>void;
   onConflict?: (path: string, conflictCopyPath: string) => void;
   onBulkDeleteBlocked?: (count: number) => void;
   onSyncActivity?: (message: string) => void;
@@ -122,6 +126,11 @@ export class SyncEngine {
     const unsentCreate = pendingOps.find((op) => op.kind === "upsert" && op.path === oldPath && !op.fileId);
     const existing = await this.opts.store.getFileByPath(oldPath);
 
+    if (existing?.deferred) {
+      await this.enqueueUpsert(newPath,true);
+      return;
+    }
+
     // A folder create can already be in flight. Keep the source path so
     // processOp can resolve its fileId after the upload or a concurrent pull.
     if (unsentCreate && !existing && !isFolderMarkerPath(newPath)) {
@@ -163,7 +172,7 @@ export class SyncEngine {
     }
 
     const existing = await this.opts.store.getFileByPath(path);
-    if (!existing) return;
+    if (!existing || existing.deferred) return;
 
     await this.opts.store.enqueueOp({
       id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -248,6 +257,11 @@ export class SyncEngine {
       await this.pullChanges();
       await this.scanLocalVault();
       await this.flushOutbox();
+      for (const file of await this.opts.store.listFiles()) {
+        if (file.deferred && !file.deleted && !this.canDefer(file.path)) {
+          await this.download(file.path);
+        }
+      }
     } finally {
       this.syncing = false;
       if (this.pendingResync) {
@@ -318,7 +332,9 @@ export class SyncEngine {
       const meta = await this.opts.vaultFs.getFileMeta(path);
       if (!meta) continue;
       const tracked = await this.opts.store.getFileByPath(path);
-      if (!tracked || tracked.sha256 !== meta.sha256) {
+      if (tracked?.deferred && (tracked.localHash ?? tracked.sha256) === meta.sha256) {
+        await this.opts.store.putFile({...tracked, deferred:false});
+      } else if (!tracked || (tracked.localHash ?? tracked.sha256) !== meta.sha256) {
         await this.enqueueUpsert(path, true);
       }
     }
@@ -334,8 +350,8 @@ export class SyncEngine {
 
     // Detect locally deleted files and folders
     for (const tracked of trackedFiles) {
-      if (!tracked.deleted && !localSet.has(tracked.path) && !movingFrom.has(tracked.path)) {
-        await this.enqueueDelete(tracked.path, true);
+      if (!tracked.deleted && !tracked.deferred && !localSet.has(tracked.path) && !movingFrom.has(tracked.path)) {
+        if (isFolderMarkerPath(tracked.path) || !(await this.opts.vaultFs.exists(tracked.path))) await this.enqueueDelete(tracked.path, true);
       }
     }
   }
@@ -392,7 +408,8 @@ export class SyncEngine {
         (op.fileId ? await this.opts.store.getFileById(op.fileId) : null) ??
         (await this.opts.store.getFileByPath(op.path)) ??
         (folder && op.oldPath ? await this.opts.store.getFileByPath(op.oldPath) : null);
-      if (!tracked || tracked.deleted) return;
+      if (!tracked || tracked.deleted || tracked.deferred) return;
+      if (!folder && (tracked.path!==op.path || await this.opts.vaultFs.exists(tracked.path))) return;
       if (folder) {
         // Never follow a stale delete to a new location or remove a path
         // that has since been recreated locally.
@@ -523,8 +540,18 @@ export class SyncEngine {
       (op.oldPath ? await this.opts.store.getFileByPath(op.oldPath) : null) ??
       (await this.opts.store.getFileByPath(op.path));
 
+    // A file created at the path of an uncached asset is not an edit to it.
+    if (tracked?.deferred) {
+      if (tracked.path === op.path && (tracked.localHash ?? tracked.sha256) === meta.sha256) {
+        await this.opts.store.putFile({...tracked,deferred:false});
+      } else {
+        this.opts.onCacheCollision?.(op.path);
+      }
+      return;
+    }
+
     // Skip no-op upload if nothing changed
-    if (tracked && !tracked.deleted && tracked.path === op.path && tracked.sha256 === meta.sha256) {
+    if (tracked && !tracked.deleted && tracked.path === op.path && (tracked.localHash ?? tracked.sha256) === meta.sha256) {
       return;
     }
 
@@ -555,6 +582,7 @@ export class SyncEngine {
         size: record.size,
         mtime: record.mtime,
         deleted: false,
+        localHash: meta.sha256,
         baseText: isMergeableTextPath(op.path) ? decodeUtf8(bytes) : undefined
       });
       await this.advanceSeq(outcome.result.seq);
@@ -668,7 +696,78 @@ export class SyncEngine {
     }
   }
 
-  private async applyRemoteEvent(event: SyncChangeEvent): Promise<void> {
+  private cacheQueue: Promise<void> = Promise.resolve();
+
+  private serializeContent<T>(work: () => Promise<T>): Promise<T> {
+    const task = this.cacheQueue.then(work);
+    this.cacheQueue = task.then(() => {}, () => {});
+    return task;
+  }
+
+  private canDefer(path: string): boolean {
+    return !path.startsWith("__") && !path.startsWith(".") && !this.isExcluded(path)
+      && !/\.(md|canvas|base|json)$/i.test(path)
+      && !!this.opts.deferContent?.(path);
+  }
+
+  async cacheFiles() {
+    return (await this.opts.store.listFiles()).filter(f => !f.deleted && !f.path.startsWith("__") && !this.isExcluded(f.path))
+      .map(({path,size,deferred,cachedAt}) => ({path,size,deferred:!!deferred,cachedAt}));
+  }
+
+  download(path: string): Promise<void> {
+    return this.serializeContent(async () => {
+      const {store,vaultFs,transport,vaultId} = this.opts;
+      const file = await store.getFileByPath(path);
+      if (!file || file.deleted) throw Error("附件不存在，请先同步");
+      if (!file.deferred) return;
+      const data = await transport.getBlob(vaultId,file.sha256);
+      const hash = await sha256Hex(data);
+      if (!this.opts.isE2EEEnabled?.() && hash !== file.sha256) throw Error("附件校验失败");
+      if ((await store.getFileById(file.fileId))?.version !== file.version ||
+          (await store.listOps()).some(op => op.path===path || op.oldPath===path) ||
+          await vaultFs.exists(path)) throw Error("本地文件已变化，请先同步");
+      await this.withSuppressed(path,()=>vaultFs.writeBinary(path,data));
+      await store.putFile({...file,deferred:false,localHash:hash,cachedAt:Date.now()});
+      this.opts.onCacheChange?.();
+    });
+  }
+
+  async release(paths: string[]): Promise<string[]> {
+    if (!this.opts.activeFiles) throw Error("无法验证云端文件");
+    const remote = new Map((await this.opts.activeFiles()).map(f=>[f.fileId,f]));
+    const released:string[]=[];
+    for (const path of new Set(paths)) {
+      await this.serializeContent(async()=>{
+        const {store,vaultFs}=this.opts;
+        if (!this.canDefer(path)) return;
+        const file=await store.getFileByPath(path);
+        if (!file || file.deleted || file.deferred) return;
+        const live=remote.get(file.fileId);
+        if (!live || live.deleted || live.path!==path || live.version!==file.version || live.sha256!==file.sha256) return;
+        if ((await store.listOps()).some(op=>op.path===path || op.oldPath===path || op.fileId===file.fileId)) return;
+        const hash=file.localHash ?? file.sha256;
+        if ((await vaultFs.getFileMeta(path))?.sha256!==hash || !this.canDefer(path)) return;
+        // Persist the guard before removal, including across a crash or delayed delete event.
+        await store.putFile({...file,deferred:true,cachedAt:undefined});
+        try {
+          if ((await vaultFs.getFileMeta(path))?.sha256!==hash) return;
+          await this.withSuppressed(path,()=>vaultFs.remove(path));
+          released.push(path);
+        } finally {
+          if (await vaultFs.exists(path)) await store.putFile(file);
+        }
+      });
+    }
+    if (released.length) this.opts.onCacheChange?.();
+    return released;
+  }
+
+  private applyRemoteEvent(event: SyncChangeEvent): Promise<void> {
+    return this.serializeContent(()=>this.applyRemoteLocked(event));
+  }
+
+  private async applyRemoteLocked(event: SyncChangeEvent): Promise<void> {
     if (event.deviceId === this.opts.deviceId) {
       return;
     }
@@ -756,7 +855,22 @@ export class SyncEngine {
       return;
     }
 
+    if (!event.deleted && event.action!=="delete" && this.canDefer(localPath)
+        && (!tracked || tracked.deferred || tracked.deleted)
+        && !(await this.opts.vaultFs.exists(localPath))
+        && (!localOldPath || !(await this.opts.vaultFs.exists(localOldPath)))) {
+      await this.opts.store.putFile({fileId:event.fileId,path:localPath,version:event.version,
+        sha256:event.sha256,size:event.size,mtime:event.mtime,deleted:false,deferred:true});
+      this.opts.onCacheChange?.();
+      return;
+    }
+
     if (event.deleted || event.action === "delete") {
+      if (tracked?.deferred) {
+        await this.opts.store.putFile({...tracked,version:event.version,deleted:true,deferred:false});
+        this.opts.onCacheChange?.();
+        return;
+      }
       const targetPath = tracked?.path ?? localPath;
       await this.withSuppressed(targetPath, async () => {
         await this.opts.vaultFs.remove(targetPath);
@@ -837,6 +951,8 @@ export class SyncEngine {
       size: event.size,
       mtime: event.mtime,
       deleted: false,
+      cachedAt: tracked?.cachedAt,
+      localHash: this.opts.isE2EEEnabled?.() ? await sha256Hex(remoteBytes) : undefined,
       baseText: isMergeableTextPath(localPath) ? decodeUtf8(remoteBytes) : undefined
     });
     this.opts.onSyncActivity?.(`Synced ${localPath} (v${event.version})`);

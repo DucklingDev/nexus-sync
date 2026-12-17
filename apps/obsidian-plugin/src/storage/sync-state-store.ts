@@ -6,6 +6,10 @@ export interface SyncedFileState {
   size: number;
   mtime: number;
   deleted: boolean;
+  /** A live remote file intentionally absent from this device. */
+  deferred?: boolean;
+  cachedAt?: number;
+  localHash?: string;
   /** Last synced UTF-8 text snapshot for 3-way merge on text notes. */
   baseText?: string;
 }
@@ -76,7 +80,8 @@ export class IndexedDBSyncStateStore implements SyncStateStore {
       const transaction = db.transaction(storeName, mode);
       const store = transaction.objectStore(storeName);
       const req = fn(store);
-      req.onsuccess = () => resolve(req.result);
+      transaction.oncomplete = () => resolve(req.result);
+      transaction.onabort = () => reject(transaction.error ?? new Error("Sync state transaction aborted"));
       req.onerror = () => reject(req.error);
     });
   }
@@ -91,7 +96,7 @@ export class IndexedDBSyncStateStore implements SyncStateStore {
   }
 
   async getFileByPath(path: string): Promise<SyncedFileState | null> {
-    const all = await this.listFiles();
+    const all = await this.tx<SyncedFileState[]>("files","readonly",s=>s.index("by_path").getAll(path));
     return all.find((f) => f.path === path && !f.deleted) ?? null;
   }
 

@@ -1,4 +1,5 @@
 import type {
+  RemoteFileRecord,
   DesiredPluginsResponse,
   DeviceInfo,
   DevicePlatform,
@@ -59,6 +60,14 @@ export class NexusHttpClient implements SyncTransport, RegistryTransport {
       body: JSON.stringify(payload)
     });
     return res.json as RegisterDeviceResponse;
+  }
+
+  async activeFiles(vault: string): Promise<RemoteFileRecord[]> {
+    const res = await requestUrl({
+      url: this.buildUrl("/api/v1/vaults/" + encodeURIComponent(vault) + "/files"),
+      method: "GET", headers: this.authHeaders()
+    });
+    return res.json.files ?? [];
   }
 
   async listDevices(): Promise<DeviceInfo[]> {
