@@ -47,6 +47,8 @@ export class SyncEngine {
   private readonly excludePrefixes: string[];
   private readonly bulkDeleteThreshold: number;
   private readonly suppressedPaths = new Map<string, number>();
+  private folderEvents: Promise<void> = Promise.resolve();
+  private readonly deferredFolderDeletes = new Set<string>();
   private syncing = false;
   private pendingResync = false;
   private flushing = false;
@@ -147,6 +149,11 @@ export class SyncEngine {
     const path = normalizeVaultPath(rawPath);
     if (this.isExcluded(path) || (!bypassSuppression && this.isSuppressed(path))) return;
 
+    if (isFolderMarkerPath(path)) {
+      await this.queueFolderRemoval(path);
+      return;
+    }
+
     // Cancel any unsent upsert for this path before it gets pushed
     const pendingOps = await this.opts.store.listOps();
     for (const op of pendingOps) {
@@ -167,23 +174,65 @@ export class SyncEngine {
     });
   }
 
+  // Obsidian does not await event handlers. Persist a rename before looking
+  // up the identity of its destination in a following delete event.
+  private queueFolderEvent(fn: () => Promise<void>): Promise<void> {
+    const task = this.folderEvents.then(fn);
+    this.folderEvents = task.catch(() => {});
+    return task;
+  }
+
+  private async queueFolderRemoval(path: string): Promise<void> {
+    const ops = await this.opts.store.listOps();
+    let source = path;
+    let fileId: string | undefined;
+    let pending = false;
+    for (const op of ops.reverse()) {
+      if (op.path !== source) continue;
+      if (op.kind === "delete") return;
+      pending = true;
+      fileId ??= op.fileId;
+      if (op.kind !== "rename" || !op.oldPath) break;
+      source = op.oldPath;
+    }
+    const tracked = await this.opts.store.getFileByPath(path) ??
+      (source !== path ? await this.opts.store.getFileByPath(source) : null);
+    if (!tracked && !fileId && !pending) return;
+
+    // A create may already be awaiting its server ID. Keep the original
+    // marker as a fallback until the current flush has committed that ID.
+    await this.opts.store.enqueueOp({
+      id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      kind: "delete",
+      path,
+      oldPath: source === path ? undefined : source,
+      fileId: fileId ?? tracked?.fileId,
+      createdAt: Date.now()
+    });
+  }
+
   async enqueueFolderCreate(rawFolderPath: string): Promise<void> {
     const norm = normalizeVaultPath(rawFolderPath);
     if (!norm) return;
-    await this.enqueueUpsert(toFolderMarkerPath(norm));
+    this.deferredFolderDeletes.delete(norm);
+    await this.queueFolderEvent(() => this.enqueueUpsert(toFolderMarkerPath(norm)));
   }
 
   async enqueueFolderRename(rawOldPath: string, rawNewPath: string): Promise<void> {
     const oldNorm = normalizeVaultPath(rawOldPath);
     const newNorm = normalizeVaultPath(rawNewPath);
     if (!oldNorm || !newNorm) return;
-    await this.enqueueRename(toFolderMarkerPath(oldNorm), toFolderMarkerPath(newNorm));
+    // A move to Obsidian's local trash can be reported as a rename.
+    if (newNorm.startsWith(".trash/")) return this.enqueueFolderDelete(oldNorm);
+    await this.queueFolderEvent(() => this.enqueueRename(toFolderMarkerPath(oldNorm), toFolderMarkerPath(newNorm)));
   }
 
   async enqueueFolderDelete(rawFolderPath: string): Promise<void> {
     const norm = normalizeVaultPath(rawFolderPath);
     if (!norm) return;
-    await this.enqueueDelete(toFolderMarkerPath(norm));
+    // A user may remove a just-downloaded folder during the mkdir echo
+    // window. A remote delete echo is harmless once its record is deleted.
+    await this.queueFolderEvent(() => this.enqueueDelete(toFolderMarkerPath(norm), true));
   }
 
   /**
@@ -298,6 +347,7 @@ export class SyncEngine {
     }
     this.flushing = true;
     try {
+      await this.folderEvents;
       const ops = await this.opts.store.listOps();
       if (ops.length === 0) return;
 
@@ -308,6 +358,20 @@ export class SyncEngine {
         return;
       }
 
+      // Within each run of deletions, send children first even when
+      // IndexedDB returns same-millisecond operations in random ID order.
+      for (let start = 0; start < ops.length;) {
+        if (ops[start]!.kind !== "delete") {
+          start++;
+          continue;
+        }
+        let end = start + 1;
+        while (ops[end]?.kind === "delete") end++;
+        const depth = (op: PendingSyncOp) => isFolderMarkerPath(op.path) ? op.path.split("/").length : Infinity;
+        const sorted = ops.slice(start, end).sort((a, b) => depth(b) - depth(a));
+        ops.splice(start, sorted.length, ...sorted);
+        start = end;
+      }
       for (const op of ops) {
         await this.processOp(op);
         await this.opts.store.removeOp(op.id);
@@ -323,10 +387,18 @@ export class SyncEngine {
 
   private async processOp(op: PendingSyncOp): Promise<void> {
     if (op.kind === "delete") {
+      const folder = isFolderMarkerPath(op.path);
       const tracked =
         (op.fileId ? await this.opts.store.getFileById(op.fileId) : null) ??
-        (await this.opts.store.getFileByPath(op.path));
+        (await this.opts.store.getFileByPath(op.path)) ??
+        (folder && op.oldPath ? await this.opts.store.getFileByPath(op.oldPath) : null);
       if (!tracked || tracked.deleted) return;
+      if (folder) {
+        // Never follow a stale delete to a new location or remove a path
+        // that has since been recreated locally.
+        if (tracked.path !== op.path && tracked.path !== op.oldPath) return;
+        if (await this.opts.vaultFs.folderExists(fromFolderMarkerPath(tracked.path))) return;
+      }
 
       const remotePath = this.toRemotePath(tracked.path);
       if (!remotePath) return;
@@ -576,6 +648,26 @@ export class SyncEngine {
     this.opts.onConflict?.(path, conflictPath);
   }
 
+  // Parent deletion may arrive before its children. Only retry directories
+  // that received an explicit remote delete, and only while they are empty.
+  private async retryDeletedParents(path: string): Promise<void> {
+    if (!this.deferredFolderDeletes.size) return;
+    const parts = path.split("/");
+    while (parts.length > 1) {
+      parts.pop();
+      const parent = parts.join("/");
+      if (!this.deferredFolderDeletes.has(parent)) continue;
+      const marker = toFolderMarkerPath(parent);
+      if (await this.opts.store.getFileByPath(marker)) {
+        this.deferredFolderDeletes.delete(parent);
+        continue;
+      }
+      await this.withSuppressed(marker, async () => {
+        if (await this.opts.vaultFs.rmdirIfEmpty(parent)) this.deferredFolderDeletes.delete(parent);
+      });
+    }
+  }
+
   private async applyRemoteEvent(event: SyncChangeEvent): Promise<void> {
     if (event.deviceId === this.opts.deviceId) {
       return;
@@ -604,7 +696,10 @@ export class SyncEngine {
           ? fromFolderMarkerPath(tracked.path)
           : folderPath;
         await this.withSuppressed(localPath, async () => {
-          await this.opts.vaultFs.rmdirIfEmpty(targetFolder);
+          if (!(await this.opts.vaultFs.rmdirIfEmpty(targetFolder)) &&
+              await this.opts.vaultFs.folderExists(targetFolder)) {
+            this.deferredFolderDeletes.add(targetFolder);
+          }
         });
         await this.opts.store.putFile({
           fileId: event.fileId,
@@ -615,10 +710,14 @@ export class SyncEngine {
           mtime: event.mtime,
           deleted: true
         });
-        this.opts.onSyncActivity?.(`Deleted folder ${targetFolder} (remote)`);
+        await this.retryDeletedParents(targetFolder);
+        if (!this.deferredFolderDeletes.has(targetFolder)) {
+          this.opts.onSyncActivity?.(`Deleted folder ${targetFolder} (remote)`);
+        }
         return;
       }
 
+      this.deferredFolderDeletes.delete(folderPath);
       // A delayed create can arrive before the local rename is flushed.
       // Record its identity below without recreating the source on disk.
       const pendingMove = !localOldPath && (await this.opts.store.listOps()).some(
@@ -671,6 +770,7 @@ export class SyncEngine {
         mtime: event.mtime,
         deleted: true
       });
+      await this.retryDeletedParents(targetPath);
       this.opts.onSyncActivity?.(`Deleted ${targetPath} (remote)`);
       return;
     }

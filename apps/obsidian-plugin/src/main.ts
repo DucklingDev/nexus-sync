@@ -1,6 +1,6 @@
 import type { WSSyncChangePayload } from "@nexus/protocol";
 import type { NexusSDK } from "@nexus/sdk";
-import { Notice, Plugin, TFile, TFolder } from "obsidian";
+import { Notice, Platform, Plugin, TFile, TFolder } from "obsidian";
 import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "./config/env-sync";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
 import { detectDevicePlatform } from "./devices/platform";
@@ -122,6 +122,15 @@ export default class NexusSyncPlugin extends Plugin {
     });
 
     this.registerVaultWatchers();
+    if (Platform.isMobile) {
+      // Mobile timers may be suspended before the normal debounce fires.
+      // Drain only persisted operations, preserving the bulk-delete guard.
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (this.connectionState === "connected") {
+          void this.syncEngine?.flushOutbox().catch(err => console.error("[Nexus Sync] mobile flush failed", err));
+        }
+      });
+    }
     this.addSettingTab(new NexusSyncSettingTab(this.app, this));
 
     this.addCommand({
