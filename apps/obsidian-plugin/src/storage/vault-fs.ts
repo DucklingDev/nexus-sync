@@ -19,6 +19,18 @@ export interface CrossPlatformAdapter {
   list(normalizedPath: string): Promise<{ files: string[]; folders: string[] }>;
 }
 
+// Optional desktop internals. Mobile and other adapters keep their own rmdir.
+interface DesktopDirectoryOps {
+  fsPromises?: { rmdir(path: string): Promise<void> };
+  getFullPath?(path: string): string;
+  reconcileInternalFile?(path: string): Promise<void>;
+  queue?<T>(task: () => Promise<T>): Promise<T>;
+}
+
+function errorCode(error: unknown): unknown {
+  return error && typeof error === "object" && "code" in error ? error.code : undefined;
+}
+
 export class VaultFileSystem {
   constructor(private readonly adapter: CrossPlatformAdapter) {}
 
@@ -62,11 +74,39 @@ export class VaultFileSystem {
       await this.adapter.remove(junk);
     }
     if (this.adapter.rmdir) {
-      await this.adapter.rmdir(normalized, false);
+      try {
+        await this.adapter.rmdir(normalized, false);
+      } catch (err) {
+        const code = errorCode(err);
+        if (code === "ENOTEMPTY" || code === "EEXIST") return false;
+        if (code !== "ERR_FS_EISDIR" && code !== "EISDIR") throw err;
+        return this.removeEmptyDesktopDirectory(normalized, err);
+      }
     } else {
       await this.adapter.remove(normalized);
     }
     return true;
+  }
+
+  private async removeEmptyDesktopDirectory(path: string, originalError: unknown): Promise<boolean> {
+    // Some Obsidian desktop versions implement rmdir(false) via fs.rm(false),
+    // which rejects even empty directories. Never retry with recursive deletion.
+    const desktop = this.adapter as CrossPlatformAdapter & DesktopDirectoryOps;
+    const fs = desktop.fsPromises;
+    if (!fs?.rmdir || !desktop.getFullPath) throw originalError;
+    const fullPath = desktop.getFullPath(path);
+    const remove = async (): Promise<boolean> => {
+      try {
+        await fs.rmdir(fullPath);
+      } catch (err) {
+        const code = errorCode(err);
+        if (code === "ENOTEMPTY" || code === "EEXIST") return false;
+        if (code !== "ENOENT") throw err;
+      }
+      await desktop.reconcileInternalFile?.(path);
+      return true;
+    };
+    return desktop.queue ? desktop.queue(remove) : remove();
   }
 
   async renameFolder(oldPath: string, newPath: string): Promise<void> {
