@@ -120,7 +120,9 @@ export class SyncEngine {
     const unsentCreate = pendingOps.find((op) => op.kind === "upsert" && op.path === oldPath && !op.fileId);
     const existing = await this.opts.store.getFileByPath(oldPath);
 
-    if (unsentCreate && !existing) {
+    // A folder create can already be in flight. Keep the source path so
+    // processOp can resolve its fileId after the upload or a concurrent pull.
+    if (unsentCreate && !existing && !isFolderMarkerPath(newPath)) {
       await this.opts.store.removeOp(unsentCreate.id);
       await this.opts.store.enqueueOp({
         id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -251,6 +253,17 @@ export class SyncEngine {
     const localSet = new Set([...localFiles, ...folderMarkers]);
     const trackedFiles = await this.opts.store.listFiles();
 
+    // A queued move accounts for both sides of the filesystem diff.
+    // Deleting the source by fileId after the move would delete the destination.
+    const movingFrom = new Set<string>();
+    const movingTo = new Set<string>();
+    for (const op of await this.opts.store.listOps()) {
+      if (op.kind === "rename" && op.oldPath && isFolderMarkerPath(op.path)) {
+        movingFrom.add(op.oldPath);
+        movingTo.add(op.path);
+      }
+    }
+
     // Detect new or modified local files (e.g. edited while offline)
     for (const path of localFiles) {
       const meta = await this.opts.vaultFs.getFileMeta(path);
@@ -263,6 +276,7 @@ export class SyncEngine {
 
     // Detect new local folders (including empty folders)
     for (const markerPath of folderMarkers) {
+      if (movingTo.has(markerPath)) continue;
       const tracked = await this.opts.store.getFileByPath(markerPath);
       if (!tracked || tracked.deleted) {
         await this.enqueueUpsert(markerPath, true);
@@ -271,7 +285,7 @@ export class SyncEngine {
 
     // Detect locally deleted files and folders
     for (const tracked of trackedFiles) {
-      if (!tracked.deleted && !localSet.has(tracked.path)) {
+      if (!tracked.deleted && !localSet.has(tracked.path) && !movingFrom.has(tracked.path)) {
         await this.enqueueDelete(tracked.path, true);
       }
     }
@@ -343,10 +357,15 @@ export class SyncEngine {
       const folderPath = fromFolderMarkerPath(op.path);
       if (!(await this.opts.vaultFs.folderExists(folderPath))) return;
 
+      // Remote children may have recreated the source during pull. Without
+      // a known source ID, leave that directory and its contents in place.
+      const oldPath = op.oldPath && !op.fileId &&
+        await this.opts.vaultFs.folderExists(fromFolderMarkerPath(op.oldPath))
+        ? undefined : op.oldPath;
       const markerSha = await sha256Hex(FOLDER_MARKER_BYTES);
       const tracked =
         (op.fileId ? await this.opts.store.getFileById(op.fileId) : null) ??
-        (op.oldPath ? await this.opts.store.getFileByPath(op.oldPath) : null) ??
+        (oldPath ? await this.opts.store.getFileByPath(oldPath) : null) ??
         (await this.opts.store.getFileByPath(op.path));
 
       if (tracked && !tracked.deleted && tracked.path === op.path && tracked.sha256 === markerSha) {
@@ -358,7 +377,7 @@ export class SyncEngine {
       const outcome = await this.opts.transport.pushFile(this.opts.vaultId, {
         fileId: tracked?.fileId,
         path: op.path,
-        oldPath: op.oldPath,
+        oldPath,
         baseVersion: tracked?.version ?? 0,
         sha256: markerSha,
         size: FOLDER_MARKER_BYTES.byteLength,
@@ -600,6 +619,11 @@ export class SyncEngine {
         return;
       }
 
+      // A delayed create can arrive before the local rename is flushed.
+      // Record its identity below without recreating the source on disk.
+      const pendingMove = !localOldPath && (await this.opts.store.listOps()).some(
+        (op) => op.kind === "rename" && op.oldPath === localPath && isFolderMarkerPath(op.path)
+      );
       const prevMarkerPath =
         localOldPath && isFolderMarkerPath(localOldPath)
           ? localOldPath
@@ -614,7 +638,7 @@ export class SyncEngine {
             await this.opts.vaultFs.renameFolder(oldFolder, folderPath);
           });
         });
-      } else {
+      } else if (!pendingMove) {
         await this.withSuppressed(localPath, async () => {
           await this.opts.vaultFs.mkdir(folderPath);
         });

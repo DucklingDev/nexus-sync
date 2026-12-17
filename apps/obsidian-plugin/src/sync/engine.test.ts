@@ -286,6 +286,56 @@ describe("SyncEngine (V0.2)", () => {
     expect(blockedCount).toBe(3);
   });
 
+  it.each(["upload", "pull", "scan", "nonempty"])("keeps folder renames across %s", async (phase) => {
+    const server = new InMemoryServer();
+    const phoneFs = new VaultFileSystem(new InMemoryAdapter());
+    const macFs = new VaultFileSystem(new InMemoryAdapter());
+    const transport = server.forDevice("phone");
+    const phone = new SyncEngine({
+      vaultId: "Nexus", deviceId: "phone", deviceName: "Phone", vaultFs: phoneFs,
+      store: new MemorySyncStateStore(), transport
+    });
+    const mac = new SyncEngine({
+      vaultId: "Nexus", deviceId: "mac", deviceName: "Mac", vaultFs: macFs,
+      store: new MemorySyncStateStore(), transport: server.forDevice("mac")
+    });
+    const rename = async () => {
+      await phoneFs.renameFolder("未命名", "工作");
+      await phone.enqueueFolderRename("未命名", "工作");
+    };
+    if (phase === "pull" || phase === "nonempty") {
+      await macFs.mkdir("未命名");
+      if (phase === "nonempty") await macFs.writeBinary("未命名/note.md", enc("keep"));
+      await mac.syncAll();
+    }
+    await phoneFs.mkdir("未命名");
+    await phone.enqueueFolderCreate("未命名");
+    if (phase === "upload") {
+      const push = transport.pushFile;
+      transport.pushFile = async (vault, request) => {
+        transport.pushFile = push;
+        await rename();
+        return push(vault, request);
+      };
+      await phone.flushOutbox();
+      await phone.flushOutbox();
+    } else {
+      if (phase === "scan") await phone.flushOutbox();
+      await rename();
+      await phone.syncAll();
+    }
+    await mac.syncAll();
+    await phone.syncAll();
+    for (const fs of [phoneFs, macFs]) {
+      if (phase === "nonempty") {
+        expect(await fs.folderExists("工作")).toBe(true);
+        expect(await fs.readBinary("未命名/note.md")).toEqual(enc("keep"));
+      } else {
+        expect(await fs.listFoldersRecursive("")).toEqual(["工作"]);
+      }
+    }
+  });
+
   it("syncs empty folders across devices (create, nested, rename, delete, and safe non-empty delete)", async () => {
     const server = new InMemoryServer();
     const macAdapter = new InMemoryAdapter();
