@@ -1,4 +1,9 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { useToast } from "./Toast";
+import {ModuleFrame,type ModuleInfo} from "./Modules";
+import {useLive} from "./live";
+import {Glyph} from "./ribbon/Glyph";
+import {RibbonPanel} from "./ribbon/Panel";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   IconDashboard,
   IconDatabase,
@@ -62,6 +67,7 @@ interface OverviewData {
   onlineDevices: number;
   pluginCount: number;
   storageBytes: number;
+  storageUsage?: Record<"files" | "history" | "plugins" | "other", number>;
   recentActivity: ActivityEvent[];
 }
 
@@ -99,13 +105,15 @@ interface BackupInfo {
   createdAt: string;
 }
 
-type NavTab = "overview" | "devices" | "plugins" | "files" | "settings";
+type NavTab = "overview" | "devices" | "plugins" | "module" | "ribbon" | "files" | "settings";
 type ThemeMode = "light" | "dark";
 
 const TAB_TITLES: Record<NavTab, string> = {
   overview: "概览与同步动态",
   devices: "设备管理中心",
   plugins: "私有插件仓库",
+  module: "插件管理",
+  ribbon: "工具栏管理",
   files: "文件与版本历史",
   settings: "安全与系统设置"
 };
@@ -152,7 +160,7 @@ export function App() {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [bootstrapSecret, setBootstrapSecret] = useState("");
-  const [authError, setAuthError] = useState("");
+  const [authError, setAuthError] = useToast("error");
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
   // Dashboard state
@@ -166,8 +174,11 @@ export function App() {
   const [selectedFile, setSelectedFile] = useState<FileRecord | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [adminBootstrapSecret, setAdminBootstrapSecret] = useState<string>("");
+  const [versionHistoryEnabled, setVersionHistoryEnabled] = useState<boolean | null>(null);
   const [historyRetentionDays, setHistoryRetentionDays] = useState<number>(90);
   const [maxVersionsPerFile, setMaxVersionsPerFile] = useState<number>(50);
+  const [maxPluginVersions, setMaxPluginVersions] = useState<string>("");
+  const [savedPluginLimit, setSavedPluginLimit] = useState<number | null>(null);
   const [maxBackups, setMaxBackups] = useState<number>(10);
   const [showSecret, setShowSecret] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
@@ -175,8 +186,18 @@ export function App() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadOverwrite, setUploadOverwrite] = useState<boolean>(true);
   const [uploadingPlugin, setUploadingPlugin] = useState<boolean>(false);
-  const [error, setError] = useState<string>("");
-  const [notice, setNotice] = useState<string>("");
+  const [error, setError] = useToast("error");
+  const [notice, setNotice] = useToast("success");
+
+  const [modules,setModules]=useState<ModuleInfo[]>([]);
+  const [moduleId,setModuleId]=useState("");
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
+  const [section,setSection]=useState<"panel"|"settings">("panel");
+  const activeModule=modules.find(m=>m.pluginId===moduleId);
+  const {live,revision}=useLive(apiBase,currentUser?token:"");
+  const [manualRefresh,refreshModules]=useState(0);
+  const legacyRibbon=plugins.some(p=>p.pluginId==="nexus-ribbon"&&p.globalEnabled)&&
+    !modules.some(m=>m.pluginId==="nexus-ribbon");
 
   // Sync theme to document root
   useEffect(() => {
@@ -205,12 +226,17 @@ export function App() {
         setCurrentUser(null);
       }
       if (!res.ok) {
-        let msg = `${res.status}`;
+        if(res.status===404&&path==="/api/v1/admin/modules")return [];
+        const text = await res.text();
+        let msg = `HTTP ${res.status}`;
         try {
-          const body = (await res.json()) as { error?: string };
-          if (body.error) msg = body.error;
+          const body = JSON.parse(text);
+          if (typeof body?.error === "string") msg = body.error;
         } catch {
-          msg = await res.text();
+          if (text && !text.trim().startsWith("<")) msg += " · " + text.slice(0, 160);
+        }
+        if (res.status === 404 && path.startsWith("/api/v1/admin/ribbon/")) {
+          msg = "当前服务端未加载工具栏接口，请重启已更新的 Nexus Server。";
         }
         throw new Error(msg);
       }
@@ -254,28 +280,41 @@ export function App() {
     };
   }, [apiBase, token]);
 
-  const loadAll = useCallback(async () => {
+  const latest=useRef({overview:0,files:0,versions:0});
+  const loadAll = useCallback(async (background=false) => {
     if (!currentUser) return;
+    const request=++latest.current.overview;
     try {
-      setError("");
-      const [ov, pl, bk, st] = await Promise.all([
+      if(!background)setError("");
+      const [ov, pl, bk, st, pages] = await Promise.all([
         apiFetch("/api/v1/admin/overview") as Promise<OverviewData>,
         apiFetch("/api/v1/admin/plugins") as Promise<{ plugins: PluginSummary[] }>,
         apiFetch("/api/v1/backups") as Promise<{ backups: BackupInfo[] }>,
-        apiFetch("/api/v1/admin/settings") as Promise<{
+        background ? null : apiFetch("/api/v1/admin/settings") as Promise<{
           bootstrapSecret: string;
+          versionHistoryEnabled?: boolean;
           historyRetentionDays: number;
           maxVersionsPerFile: number;
+          maxPluginVersions?: number;
           maxBackups: number;
-        }>
+        }>,
+        apiFetch("/api/v1/admin/modules") as Promise<ModuleInfo[]>
       ]);
+      if(request!==latest.current.overview&&!st)return;
+      if(st){
+        setAdminBootstrapSecret(st.bootstrapSecret ?? "");
+        setVersionHistoryEnabled(st.versionHistoryEnabled ?? null);
+        if (st.historyRetentionDays) setHistoryRetentionDays(st.historyRetentionDays);
+        if (st.maxVersionsPerFile) setMaxVersionsPerFile(st.maxVersionsPerFile);
+        setSavedPluginLimit(st.maxPluginVersions ?? null);
+        setMaxPluginVersions(String(st.maxPluginVersions ?? ""));
+        if (st.maxBackups) setMaxBackups(st.maxBackups);
+      }
+      if(request!==latest.current.overview)return;
       setOverview(ov);
       setPlugins(pl.plugins ?? []);
       setBackups(bk.backups ?? []);
-      setAdminBootstrapSecret(st.bootstrapSecret ?? "");
-      if (st.historyRetentionDays) setHistoryRetentionDays(st.historyRetentionDays);
-      if (st.maxVersionsPerFile) setMaxVersionsPerFile(st.maxVersionsPerFile);
-      if (st.maxBackups) setMaxBackups(st.maxBackups);
+      setModules(pages);
       if (ov.vaults.length > 0 && !ov.vaults.some((v) => v.id === selectedVault)) {
         setSelectedVault(ov.vaults[0]!.id);
       }
@@ -287,11 +326,12 @@ export function App() {
   const loadFiles = useCallback(
     async (vaultId: string) => {
       if (!vaultId || !currentUser) return;
+      const request=++latest.current.files;
       try {
         const data = (await apiFetch(
           `/api/v1/vaults/${encodeURIComponent(vaultId)}/files`
         )) as { files: FileRecord[] };
-        setFiles(data.files ?? []);
+        if(request===latest.current.files)setFiles(data.files ?? []);
       } catch (err) {
         setError(`加载文件失败：${String(err)}`);
       }
@@ -300,12 +340,13 @@ export function App() {
   );
 
   const loadVersions = async (file: FileRecord) => {
+    const request=++latest.current.versions;
     setSelectedFile(file);
     try {
       const data = (await apiFetch(
         `/api/v1/vaults/${encodeURIComponent(selectedVault)}/files/${encodeURIComponent(file.fileId)}/versions`
       )) as { versions: FileVersion[] };
-      setVersions(data.versions ?? []);
+      if(request===latest.current.versions)setVersions(data.versions ?? []);
     } catch (err) {
       setError(`加载版本历史失败：${String(err)}`);
     }
@@ -317,9 +358,28 @@ export function App() {
 
   useEffect(() => {
     if (currentUser && tab === "files" && selectedVault) {
+      latest.current.versions++;setSelectedFile(null);setVersions([]);
       void loadFiles(selectedVault);
     }
   }, [currentUser, tab, selectedVault, loadFiles]);
+
+  useEffect(()=>{
+    if(!currentUser||!revision)return;
+    void loadAll(true);
+    if(tab==="files"){
+      void loadFiles(selectedVault);
+      if(selectedFile)void loadVersions(selectedFile);
+    }
+  },[revision]);
+
+  useEffect(()=>{
+    if(tab==="module"&&!activeModule)setTab("plugins");
+    if(tab==="ribbon"&&!legacyRibbon){
+      if(modules.some(m=>m.pluginId==="nexus-ribbon")){
+        setModuleId("nexus-ribbon");setTab("module");
+      }else setTab("plugins");
+    }
+  },[activeModule,legacyRibbon,modules,tab]);
 
   const filteredFiles = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -520,16 +580,19 @@ export function App() {
       await apiFetch("/api/v1/admin/settings", {
         method: "PUT",
         body: JSON.stringify({
+          versionHistoryEnabled: versionHistoryEnabled ?? undefined,
           historyRetentionDays,
           maxVersionsPerFile,
+          maxPluginVersions: savedPluginLimit === null ? undefined : Number(maxPluginVersions),
           maxBackups
         })
       });
+      if (savedPluginLimit !== null) setSavedPluginLimit(Number(maxPluginVersions));
       setNotice(
-        `已保存存储保留策略：保留 ${historyRetentionDays} 天 / 单文件最多 ${maxVersionsPerFile} 版 / 最多 ${maxBackups} 份快照`
+        "已保存存储策略，将在下次清理时生效"
       );
     } catch (err) {
-      setError(`保存保留策略失败：${err instanceof Error ? err.message : String(err)}`);
+      setError(`保存存储设置失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSavingSettings(false);
     }
@@ -537,18 +600,20 @@ export function App() {
 
   const handleRunGC = async () => {
     setError("");
+    if (savedPluginLimit && !window.confirm(`按已保存的策略清理历史版本和快照，每个插件保留最近 ${savedPluginLimit} 个版本，另保留启用或锁定的版本。清理后无法回滚到已移除的版本。继续吗？`)) return;
     setRunningGC(true);
     try {
       const report = (await apiFetch("/api/v1/admin/gc?immediate=1", {
         method: "POST"
       })) as {
         prunedVersions: number;
+        prunedPluginVersions?: number;
         prunedBackups: number;
         prunedBlobs: number;
         freedBytes: number;
       };
       setNotice(
-        `清理完成：回收 ${report.prunedVersions} 条过期历史版本、${report.prunedBlobs} 个孤儿对象、${report.prunedBackups} 份旧快照，共释放 ${formatBytes(report.freedBytes)}`
+        `清理完成：回收 ${report.prunedVersions} 个文件版本、${report.prunedPluginVersions ?? 0} 个插件版本、${report.prunedBlobs} 个孤儿对象、${report.prunedBackups} 份旧快照，共释放 ${formatBytes(report.freedBytes)}`
       );
       await loadAll();
     } catch (err) {
@@ -600,7 +665,7 @@ export function App() {
                 : "需要验证服务端 Bootstrap Secret 才能创建额外账号"}
           </p>
 
-          {authError && <div className="alert alert-error">{authError}</div>}
+          <div className="toast-stack">{authError}</div>
 
           <div className="field">
             <label>用户名</label>
@@ -716,50 +781,93 @@ export function App() {
           </div>
         </div>
 
-        <nav className="nav-list">
-          <button
-            className={`nav-item ${tab === "overview" ? "active" : ""}`}
-            onClick={() => setTab("overview")}
-          >
-            <span className="nav-item-left">
-              <IconDashboard /> 概览与活动
-            </span>
-          </button>
-          <button
-            className={`nav-item ${tab === "devices" ? "active" : ""}`}
-            onClick={() => setTab("devices")}
-          >
-            <span className="nav-item-left">
-              <IconDevices /> 设备管理
-            </span>
-            <span className="nav-badge">{overview?.devices.length ?? 0}</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "plugins" ? "active" : ""}`}
-            onClick={() => setTab("plugins")}
-          >
-            <span className="nav-item-left">
-              <IconPlugins /> 插件仓库
-            </span>
-            <span className="nav-badge">{plugins.length}</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "files" ? "active" : ""}`}
-            onClick={() => setTab("files")}
-          >
-            <span className="nav-item-left">
-              <IconFiles /> 文件与版本
-            </span>
-            <span className="nav-badge">{overview?.totalFiles ?? 0}</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "settings" ? "active" : ""}`}
-            onClick={() => setTab("settings")}
-          >
-            <span className="nav-item-left">
-              <IconSettings /> 系统设置
-            </span>
-          </button>
+        <nav className="nav-list" aria-label="主导航">
+          <div className="nav-group" role="group" aria-label="系统功能">
+            <span className="nav-heading" aria-hidden="true">系统功能</span>
+            <button
+              className={`nav-item ${tab === "overview" ? "active" : ""}`}
+              onClick={() => setTab("overview")}
+            >
+              <span className="nav-item-left">
+                <IconDashboard /> 概览与活动
+              </span>
+            </button>
+            <button
+              className={`nav-item ${tab === "devices" ? "active" : ""}`}
+              onClick={() => setTab("devices")}
+            >
+              <span className="nav-item-left">
+                <IconDevices /> 设备管理
+              </span>
+              <span className="nav-badge">{overview?.devices.length ?? 0}</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "plugins" ? "active" : ""}`}
+              onClick={() => setTab("plugins")}
+            >
+              <span className="nav-item-left">
+                <IconPlugins /> 插件仓库
+              </span>
+              <span className="nav-badge">{plugins.length}</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "files" ? "active" : ""}`}
+              onClick={() => setTab("files")}
+            >
+              <span className="nav-item-left">
+                <IconFiles /> 文件与版本
+              </span>
+              <span className="nav-badge">{overview?.totalFiles ?? 0}</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "settings" ? "active" : ""}`}
+              onClick={() => setTab("settings")}
+            >
+              <span className="nav-item-left">
+                <IconSettings /> 系统设置
+              </span>
+            </button>
+          </div>
+          {(legacyRibbon || modules.length > 0) && (
+            <div className="nav-group" role="group" aria-label="插件功能">
+              <span className="nav-heading" aria-hidden="true">插件功能</span>
+              {legacyRibbon&&<button className={`nav-item ${tab === "ribbon" ? "active" : ""}`} onClick={()=>setTab("ribbon")}>
+                <span className="nav-item-left"><Glyph name="panel-left"/> 工具栏管理</span>
+              </button>}
+              {modules.map(page=>{
+                const id=page.pluginId;
+                const active=tab==="module" && moduleId===id;
+                const open=!!expanded[id];
+                const select=(next:"panel"|"settings")=>{
+                  setModuleId(id); setSection(next); setTab("module");
+                };
+                if(!page.splitNavigation)return (
+                  <button key={id} title={page.title+" · "+page.version}
+                    className={`nav-item ${active?"active":""}`} onClick={()=>select("panel")}>
+                    <span className="nav-item-left"><Glyph name={page.icon||"box"}/> {page.title}</span>
+                  </button>
+                );
+                return <div key={id} className="nav-branch">
+                  <button title={page.title+" · "+page.version} aria-expanded={open}
+                    className={`nav-item ${active&&!open?"active":""}`}
+                    onClick={()=>setExpanded(prev=>({...prev,[id]:!prev[id]}))}>
+                    <span className="nav-item-left"><Glyph name={page.icon||"box"}/> {page.title}</span>
+                    <Glyph name={open?"down":"right"} size={15}/>
+                  </button>
+                  {open&&<div className="nav-children">
+                    {(["panel","settings"] as const).map(key=>(
+                      <button key={key} className={`nav-item ${active&&section===key?"active":""}`}
+                        aria-current={active&&section===key?"page":undefined} onClick={()=>select(key)}>
+                        <span className="nav-item-left">{key==="panel"?<IconDashboard/>:<IconSettings/>}
+                          {key==="panel"?"面板":"设置"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>}
+                </div>;
+              })}
+            </div>
+          )}
         </nav>
 
         <div className="sidebar-footer">
@@ -783,10 +891,10 @@ export function App() {
       <div className="main-area">
         <header className="topbar">
           <div className="page-title-group">
-            <h2>{TAB_TITLES[tab]}</h2>
-            <span className={`status-pill ${overview ? "" : "offline"}`}>
+            <h2>{tab==="module"?activeModule?.title+(activeModule?.splitNavigation?(section==="panel"?" / 面板":" / 设置"):""):TAB_TITLES[tab]}</h2>
+            <span className={`status-pill ${live ? "" : "offline"}`}>
               <span className="pulse-dot" />
-              {overview ? "服务运行中" : "同步中"}
+              {live ? "实时更新中" : "自动重连中"}
             </span>
           </div>
 
@@ -798,30 +906,14 @@ export function App() {
             >
               {theme === "dark" ? <IconSun /> : <IconMoon />}
             </button>
-            <button className="btn btn-secondary" onClick={() => void loadAll()}>
+            <button className="btn btn-secondary" onClick={() => {void loadAll();refreshModules(n=>n+1)}}>
               <IconRefresh /> 刷新
             </button>
           </div>
         </header>
 
+        <div className="toast-stack">{error}{notice}</div>
         <main className="content">
-          {error && (
-            <div className="alert alert-error">
-              <span>{error}</span>
-              <button className="btn btn-ghost btn-sm" onClick={() => setError("")}>
-                关闭
-              </button>
-            </div>
-          )}
-          {notice && (
-            <div className="alert alert-info">
-              <span>{notice}</span>
-              <button className="btn btn-ghost btn-sm" onClick={() => setNotice("")}>
-                关闭
-              </button>
-            </div>
-          )}
-
           {tab === "overview" && (
             <>
               <div className="kpi-grid">
@@ -868,7 +960,12 @@ export function App() {
                     </span>
                   </div>
                   <div className="kpi-value">{formatBytes(overview?.storageBytes ?? 0)}</div>
-                  <div className="kpi-sub">SHA-256 内容寻址去重</div>
+                  {overview?.storageUsage ? (
+                    <div className="kpi-sub" title="相同内容只计一次，优先计入当前文件，其次为插件包和历史版本">
+                      当前文件 {formatBytes(overview.storageUsage.files)} · 历史 {formatBytes(overview.storageUsage.history)}
+                      <br />插件包 {formatBytes(overview.storageUsage.plugins)} · 其他 {formatBytes(overview.storageUsage.other)}
+                    </div>
+                  ) : <div className="kpi-sub">SHA-256 内容寻址去重</div>}
                 </div>
               </div>
 
@@ -1033,7 +1130,7 @@ export function App() {
                   <p className="card-desc">
                     直接选择包含 <code className="mono">manifest.json</code> 和{" "}
                     <code className="mono">main.js</code> 的 <code className="mono">.zip</code>{" "}
-                    压缩包上传，服务端将自动签名并实时推送到所有在线设备安装启用。
+                    上传后自动签名并推送至在线设备。包含管理页的插件会自动出现在左侧菜单。
                   </p>
                 </div>
               </div>
@@ -1190,6 +1287,18 @@ export function App() {
             </div>
           )}
 
+          {tab==="module"&&activeModule&&<>
+            {(overview?.vaults.length??0)>1&&<select className="select" aria-label="插件仓库范围" value={selectedVault} onChange={e=>setSelectedVault(e.target.value)}>
+              {overview?.vaults.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}
+            </select>}
+            <ModuleFrame key={activeModule.pluginId+activeModule.digest+selectedVault} info={activeModule} api={apiFetch}
+              revision={revision+manualRefresh} context={{vault:selectedVault,theme,section:activeModule.splitNavigation?section:undefined,
+                devices:(overview?.devices??[]).map(({id,name,online,platform})=>({id,name,online,platform}))}}/>
+          </>}
+          {tab === "ribbon" && (
+            <RibbonPanel revision={revision+manualRefresh} key={selectedVault} api={apiFetch} vault={selectedVault}
+              vaults={overview?.vaults??[]} select={setSelectedVault} />
+          )}
           {tab === "files" && (
             <div className="grid-2">
               <div className="card">
@@ -1282,6 +1391,7 @@ export function App() {
                         </tr>
                       </thead>
                       <tbody>
+                        {!versions.length && <tr><td colSpan={3} className="empty-state">暂无可恢复的历史版本</td></tr>}
                         {versions.map((v) => (
                           <tr key={v.version}>
                             <td>
@@ -1382,15 +1492,30 @@ export function App() {
                       <IconHardDrive />
                     </span>
                     <div>
-                      <h3 className="card-title">历史保留策略与垃圾回收 (GC)</h3>
+                      <h3 className="card-title">文件版本与存储管理</h3>
                       <p className="card-desc">
-                        服务端每 24 小时自动清理过期历史版本与孤儿对象（始终保留每个文件的最新版本与全部插件包）。
+                        每 24 小时按已保存的策略清理历史版本、旧插件包和快照。
                       </p>
                     </div>
                   </div>
                 </div>
 
                 <form onSubmit={(e) => void handleSaveRetention(e)}>
+                  <div className="field">
+                    <div style={{display:"flex", justifyContent:"space-between", alignItems:"center"}}>
+                      <strong>文件版本管理</strong>
+                      <button type="button" role="switch" aria-label="文件版本管理"
+                        aria-checked={!!versionHistoryEnabled}
+                        disabled={versionHistoryEnabled === null || savingSettings}
+                        className={`switch-track ${versionHistoryEnabled ? "is-on" : ""}`}
+                        onClick={() => setVersionHistoryEnabled(value => !value)}>
+                        <span className="switch-thumb" />
+                      </button>
+                    </div>
+                    <p className="card-desc">{versionHistoryEnabled === null ? "等待服务端提供版本管理设置，请检查服务端是否已更新。" :
+                      versionHistoryEnabled ? "开启后为所有仓库保存文件历史，可按以下策略恢复旧版本。" :
+                      "关闭后所有仓库继续同步，期间的修改不会生成可恢复版本。已有历史仍按以下策略清理，整库快照不受影响。"}</p>
+                  </div>
                   <div className="field">
                     <label>历史版本保留天数</label>
                     <input
@@ -1416,6 +1541,14 @@ export function App() {
                     />
                   </div>
                   <div className="field">
+                    <label htmlFor="plugin-version-limit">每个插件保留的最近版本数</label>
+                    <input id="plugin-version-limit" className="input" type="number" min={0} required
+                      disabled={savedPluginLimit === null || savingSettings || runningGC}
+                      value={maxPluginVersions} onChange={e => setMaxPluginVersions(e.target.value)} />
+                    <p className="card-desc">{savedPluginLimit === null ? "请更新并重启服务端以设置插件保留数量。" :
+                      "按发布时间计算，稳定版和开发版合计。当前生效和平台锁定的版本额外保留。填 0 保留全部。"}</p>
+                  </div>
+                  <div className="field">
                     <label>整库快照最多保留份数 (.tar.gz)</label>
                     <input
                       className="input"
@@ -1434,12 +1567,12 @@ export function App() {
                       className="btn btn-primary"
                       disabled={savingSettings}
                     >
-                      保存保留策略
+                      保存存储设置
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      disabled={runningGC}
+                      disabled={runningGC || savingSettings || (savedPluginLimit !== null && String(savedPluginLimit) !== maxPluginVersions)}
                       onClick={() => void handleRunGC()}
                     >
                       {runningGC ? "清理中..." : "立即清理并释放空间"}

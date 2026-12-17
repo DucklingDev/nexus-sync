@@ -114,6 +114,17 @@ CREATE TABLE IF NOT EXISTS plugin_releases (
 	FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id)
 );
 
+CREATE TABLE IF NOT EXISTS console_modules (
+    plugin_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    title TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    document TEXT NOT NULL,
+    PRIMARY KEY(plugin_id,version),
+    FOREIGN KEY(plugin_id,version) REFERENCES plugin_releases(plugin_id,version) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS plugin_policies (
 	plugin_id TEXT NOT NULL,
 	platform TEXT NOT NULL,

@@ -42,6 +42,8 @@ type ReleaseMeta struct {
 }
 
 type PublishInput struct {
+	module           *ConsoleModule
+	overwrite        bool
 	PluginID         string `json:"pluginId"`
 	Name             string `json:"name"`
 	Description      string `json:"description"`
@@ -228,7 +230,7 @@ func (s *Service) Publish(ctx context.Context, input PublishInput) (*ReleaseMeta
 	if err != nil {
 		return nil, err
 	}
-	if currentActive != "" && compareSemver(input.Version, currentActive) <= 0 {
+	if currentActive != "" && compareSemver(input.Version, currentActive) <= 0 && !(input.overwrite && input.Version == currentActive) {
 		return nil, ErrDowngradeNotAllowed
 	}
 
@@ -278,6 +280,11 @@ func (s *Service) Publish(ctx context.Context, input PublishInput) (*ReleaseMeta
 		return nil, fmt.Errorf("upsert plugin: %w", err)
 	}
 
+	if input.overwrite {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_releases WHERE plugin_id=? AND version=? AND channel=?", input.PluginID, input.Version, input.Channel); err != nil {
+			return nil, err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO plugin_releases (plugin_id, version, channel, min_app_version, is_desktop_only, main_js_sha256, manifest_sha256, styles_css_sha256, signature_ed25519, public_key_ed25519, released_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -286,6 +293,12 @@ func (s *Service) Publish(ctx context.Context, input PublishInput) (*ReleaseMeta
 		return nil, fmt.Errorf("insert plugin release: %w", err)
 	}
 
+	if m := input.module; m != nil {
+		_, err = tx.ExecContext(ctx, "INSERT INTO console_modules(plugin_id,version,title,icon,digest,document) VALUES(?,?,?,?,?,?)", input.PluginID, input.Version, m.Title, m.Icon, m.Digest, m.Document)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -326,11 +339,18 @@ func (s *Service) Rollback(ctx context.Context, pluginID, channel, targetVersion
 	if channel == "dev" {
 		col = "active_dev_version"
 	}
-	_, err = s.db.ExecContext(ctx, fmt.Sprintf(`
-		UPDATE plugins SET %s = ?, allow_downgrade = 1, updated_at = ? WHERE plugin_id = ?
-	`, col), targetVersion, now, pluginID)
+	// GC may have removed the target after GetRelease.
+	result, err := s.db.ExecContext(ctx, fmt.Sprintf(`
+  UPDATE plugins SET %s = ?, allow_downgrade = 1, updated_at = ? WHERE plugin_id = ?
+  AND EXISTS (SELECT 1 FROM plugin_releases WHERE plugin_id = ? AND version = ?)
+ `, col), targetVersion, now, pluginID, pluginID, targetVersion)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrReleaseNotFound
 	}
 	return rel, nil
 }
@@ -400,18 +420,18 @@ func (s *Service) DesiredForDevice(ctx context.Context, deviceID, platform strin
 	defer rows.Close()
 
 	type rowData struct {
-		pluginID         string
-		desktopOnly      bool
-		globalEnabled    bool
-		stableVer        string
-		devVer           string
-		allowDowngrade   bool
-		hasPolicy        bool
-		policyEnabled    bool
-		pinnedVer        string
-		channel          string
-		hasDevicePolicy  bool
-		devicePolicyOn   bool
+		pluginID        string
+		desktopOnly     bool
+		globalEnabled   bool
+		stableVer       string
+		devVer          string
+		allowDowngrade  bool
+		hasPolicy       bool
+		policyEnabled   bool
+		pinnedVer       string
+		channel         string
+		hasDevicePolicy bool
+		devicePolicyOn  bool
 	}
 
 	var items []rowData

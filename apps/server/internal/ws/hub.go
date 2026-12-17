@@ -35,6 +35,7 @@ type client struct {
 }
 
 type Hub struct {
+	changes  chan struct{}
 	mu       sync.RWMutex
 	clients  map[string]*client
 	authSvc  *auth.Service
@@ -43,6 +44,7 @@ type Hub struct {
 
 func NewHub(authSvc *auth.Service) *Hub {
 	return &Hub{
+		changes: make(chan struct{}),
 		clients: make(map[string]*client),
 		authSvc: authSvc,
 		upgrader: websocket.Upgrader{
@@ -78,11 +80,27 @@ func (h *Hub) Disconnect(deviceID string) {
 	h.mu.Unlock()
 	if ok {
 		_ = c.conn.Close()
+		h.NotifyConsole()
 	}
+}
+
+// Subscriptions only signal invalidation. No device payload or user
+// credentials are forwarded to the browser.
+func (h *Hub) Changes() <-chan struct{} {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.changes
+}
+func (h *Hub) NotifyConsole() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	close(h.changes)
+	h.changes = make(chan struct{})
 }
 
 // BroadcastExcept sends a typed JSON message to all online devices except excludeDeviceID.
 func (h *Hub) BroadcastExcept(excludeDeviceID, msgType string, payload any) {
+	h.NotifyConsole()
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
 		return
@@ -97,15 +115,11 @@ func (h *Hub) BroadcastExcept(excludeDeviceID, msgType string, payload any) {
 	}
 
 	h.mu.RLock()
-	targets := make([]*client, 0, len(h.clients))
+	defer h.mu.RUnlock()
 	for id, c := range h.clients {
-		if id != excludeDeviceID {
-			targets = append(targets, c)
+		if id == excludeDeviceID {
+			continue
 		}
-	}
-	h.mu.RUnlock()
-
-	for _, c := range targets {
 		select {
 		case c.send <- raw:
 		default:
@@ -135,6 +149,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, device *auth.Devic
 	h.mu.Unlock()
 
 	_ = h.authSvc.TouchLastSeen(context.Background(), device.ID)
+	h.NotifyConsole()
 	h.enqueueJSON(c, "welcome", WelcomePayload{
 		ProtocolVersion: ProtocolVersion,
 		DeviceID:        device.ID,
@@ -153,6 +168,7 @@ func (h *Hub) readLoop(c *client) {
 			delete(h.clients, c.deviceID)
 		}
 		h.mu.Unlock()
+		h.NotifyConsole()
 		close(c.send)
 		_ = c.conn.Close()
 		_ = h.authSvc.TouchLastSeen(context.Background(), c.deviceID)
@@ -186,6 +202,7 @@ func (h *Hub) readLoop(c *client) {
 			}
 			_ = json.Unmarshal(msg.Payload, &hello)
 			_ = h.authSvc.UpdateDevicePluginVersion(context.Background(), c.deviceID, hello.PluginVersion)
+			h.NotifyConsole()
 		}
 	}
 }

@@ -14,25 +14,30 @@ import (
 )
 
 type RetentionPolicy struct {
-	HistoryRetentionDays int `json:"historyRetentionDays"`
-	MaxVersionsPerFile   int `json:"maxVersionsPerFile"`
-	MaxBackups           int `json:"maxBackups"`
+	VersionHistoryEnabled bool `json:"versionHistoryEnabled"`
+	HistoryRetentionDays  int  `json:"historyRetentionDays"`
+	MaxVersionsPerFile    int  `json:"maxVersionsPerFile"`
+	MaxPluginVersions     int  `json:"maxPluginVersions"`
+	MaxBackups            int  `json:"maxBackups"`
 }
 
 func DefaultRetentionPolicy() RetentionPolicy {
 	return RetentionPolicy{
-		HistoryRetentionDays: 90,
-		MaxVersionsPerFile:   50,
-		MaxBackups:           10,
+		VersionHistoryEnabled: true,
+		HistoryRetentionDays:  90,
+		MaxVersionsPerFile:    50,
+		MaxPluginVersions:     3,
+		MaxBackups:            10,
 	}
 }
 
 type GCReport struct {
-	PrunedVersions int    `json:"prunedVersions"`
-	PrunedBackups  int    `json:"prunedBackups"`
-	PrunedBlobs    int    `json:"prunedBlobs"`
-	FreedBytes     int64  `json:"freedBytes"`
-	RanAt          string `json:"ranAt"`
+	PrunedVersions       int    `json:"prunedVersions"`
+	PrunedPluginVersions int    `json:"prunedPluginVersions"`
+	PrunedBackups        int    `json:"prunedBackups"`
+	PrunedBlobs          int    `json:"prunedBlobs"`
+	FreedBytes           int64  `json:"freedBytes"`
+	RanAt                string `json:"ranAt"`
 }
 
 func (s *Service) GetRetentionPolicy(ctx context.Context) RetentionPolicy {
@@ -40,11 +45,17 @@ func (s *Service) GetRetentionPolicy(ctx context.Context) RetentionPolicy {
 	if s.db == nil {
 		return p
 	}
+	if v, ok := getIntSetting(ctx, s.db, "version_history_enabled"); ok {
+		p.VersionHistoryEnabled = v != 0
+	}
 	if v, ok := getIntSetting(ctx, s.db, "history_retention_days"); ok && v >= 1 {
 		p.HistoryRetentionDays = v
 	}
 	if v, ok := getIntSetting(ctx, s.db, "max_versions_per_file"); ok && v >= 1 {
 		p.MaxVersionsPerFile = v
+	}
+	if v, ok := getIntSetting(ctx, s.db, "max_plugin_versions"); ok && v >= 0 {
+		p.MaxPluginVersions = v
 	}
 	if v, ok := getIntSetting(ctx, s.db, "max_backups"); ok && v >= 1 {
 		p.MaxBackups = v
@@ -53,17 +64,28 @@ func (s *Service) GetRetentionPolicy(ctx context.Context) RetentionPolicy {
 }
 
 func (s *Service) SaveRetentionPolicy(ctx context.Context, p RetentionPolicy) error {
-	if p.HistoryRetentionDays < 1 || p.MaxVersionsPerFile < 1 || p.MaxBackups < 1 {
-		return errors.New("retention values must be >= 1")
+	if p.HistoryRetentionDays < 1 || p.MaxVersionsPerFile < 1 || p.MaxBackups < 1 || p.MaxPluginVersions < 0 {
+		return errors.New("invalid retention policy")
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	enabled := "0"
+	if p.VersionHistoryEnabled {
+		enabled = "1"
+	}
 	pairs := [][2]string{
+		{"version_history_enabled", enabled},
 		{"history_retention_days", strconv.Itoa(p.HistoryRetentionDays)},
 		{"max_versions_per_file", strconv.Itoa(p.MaxVersionsPerFile)},
+		{"max_plugin_versions", strconv.Itoa(p.MaxPluginVersions)},
 		{"max_backups", strconv.Itoa(p.MaxBackups)},
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	for _, kv := range pairs {
-		if _, err := s.db.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO system_settings (key, value, updated_at)
 			VALUES (?, ?, ?)
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
@@ -71,7 +93,7 @@ func (s *Service) SaveRetentionPolicy(ctx context.Context, p RetentionPolicy) er
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RunGC prunes expired file versions, rotates old snapshot archives, and reclaims unreferenced blobs.
@@ -146,6 +168,35 @@ func (s *Service) RunGC(ctx context.Context, minBlobAge time.Duration) (*GCRepor
 	report.PrunedBackups = prunedBackups
 	report.FreedBytes += backupBytes
 
+	// Rank both channels together before excluding active and pinned releases.
+	// The single DELETE also cascades to the corresponding console modules.
+	if policy.MaxPluginVersions > 0 {
+		res, err := db.ExecContext(ctx, `
+     DELETE FROM plugin_releases WHERE rowid IN (
+       SELECT ranked.id FROM (
+         SELECT rowid AS id, plugin_id, version,
+           ROW_NUMBER() OVER (PARTITION BY plugin_id ORDER BY released_at DESC, rowid DESC) AS position
+         FROM plugin_releases
+       ) ranked
+       JOIN plugins p ON p.plugin_id = ranked.plugin_id
+       WHERE ranked.position > ?1
+         AND COALESCE((SELECT value FROM system_settings WHERE key='max_plugin_versions'), '3') = CAST(?1 AS TEXT)
+         AND ranked.version NOT IN (p.active_stable_version, p.active_dev_version)
+         AND NOT EXISTS (
+           SELECT 1 FROM plugin_policies policy
+           WHERE policy.plugin_id = ranked.plugin_id AND policy.pinned_version = ranked.version
+         )
+     )
+   `, policy.MaxPluginVersions)
+		if err != nil {
+			return nil, fmt.Errorf("prune plugin versions: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		report.PrunedPluginVersions = int(n)
+	}
 	// 4. Collect all referenced SHA-256 hashes across active files, retained versions, and plugin releases
 	keepSet := make(map[string]struct{})
 	collectHashes := func(query string) error {
@@ -156,7 +207,10 @@ func (s *Service) RunGC(ctx context.Context, minBlobAge time.Duration) (*GCRepor
 		defer qRows.Close()
 		for qRows.Next() {
 			var h string
-			if err := qRows.Scan(&h); err == nil && h != "" {
+			if err := qRows.Scan(&h); err != nil {
+				return err
+			}
+			if h != "" {
 				keepSet[strings.ToLower(h)] = struct{}{}
 			}
 		}
@@ -166,7 +220,7 @@ func (s *Service) RunGC(ctx context.Context, minBlobAge time.Duration) (*GCRepor
 	if err := collectHashes(`SELECT sha256 FROM files WHERE deleted = 0`); err != nil {
 		return nil, err
 	}
-	if err := collectHashes(`SELECT sha256 FROM file_versions`); err != nil {
+	if err := collectHashes(`SELECT sha256 FROM file_versions WHERE deleted = 0`); err != nil {
 		return nil, err
 	}
 	if err := collectHashes(`SELECT main_js_sha256 FROM plugin_releases`); err != nil {

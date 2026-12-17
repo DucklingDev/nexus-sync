@@ -100,14 +100,30 @@ func (s *BlobStore) Get(hash string) ([]byte, error) {
 }
 
 func (s *BlobStore) TotalBytes() int64 {
-	var total int64
-	_ = filepath.Walk(s.rootDir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			total += info.Size()
+	totals, _ := s.BytesByCategory(nil)
+	return totals["total"]
+}
+
+func (s *BlobStore) BytesByCategory(categories map[string]string) (map[string]int64, error) {
+	totals := map[string]int64{"total": 0, "files": 0, "history": 0, "plugins": 0, "other": 0}
+	err := filepath.Walk(s.rootDir, func(_ string, info os.FileInfo, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			key := categories[info.Name()]
+			if key == "" {
+				key = "other"
+			}
+			totals[key] += info.Size()
+			totals["total"] += info.Size()
 		}
 		return nil
 	})
-	return total
+	return totals, err
 }
 
 // PruneUnreferenced deletes blob files not present in keepSet that are older than minAge.
