@@ -13,6 +13,7 @@ export interface CrossPlatformAdapter {
   readBinary(normalizedPath: string): Promise<ArrayBuffer>;
   writeBinary(normalizedPath: string, data: ArrayBuffer): Promise<void>;
   remove(normalizedPath: string): Promise<void>;
+  rmdir?(normalizedPath: string, recursive: boolean): Promise<void>;
   rename(normalizedPath: string, normalizedNewPath: string): Promise<void>;
   mkdir(normalizedPath: string): Promise<void>;
   list(normalizedPath: string): Promise<{ files: string[]; folders: string[] }>;
@@ -27,6 +28,69 @@ export class VaultFileSystem {
 
   async exists(path: string): Promise<boolean> {
     return this.adapter.exists(normalizeVaultPath(path));
+  }
+
+  async folderExists(path: string): Promise<boolean> {
+    const normalized = normalizeVaultPath(path);
+    if (!normalized) return false;
+    const stat = await this.adapter.stat(normalized);
+    return stat?.type === "folder";
+  }
+
+  async mkdir(path: string): Promise<void> {
+    const normalized = normalizeVaultPath(path);
+    if (!normalized) return;
+    await this.ensureParentDirs(normalized);
+    if (!(await this.adapter.exists(normalized))) {
+      await this.adapter.mkdir(normalized);
+    }
+  }
+
+  async rmdirIfEmpty(path: string): Promise<boolean> {
+    const normalized = normalizeVaultPath(path);
+    if (!normalized) return false;
+    if (!(await this.folderExists(normalized))) return false;
+    const listed = await this.adapter.list(normalized);
+    const meaningfulFiles = listed.files.filter((f) => {
+      const base = f.split("/").pop()?.toLowerCase() ?? "";
+      return base !== ".ds_store" && base !== "thumbs.db";
+    });
+    if (meaningfulFiles.length > 0 || listed.folders.length > 0) {
+      return false;
+    }
+    for (const junk of listed.files) {
+      await this.adapter.remove(junk);
+    }
+    if (this.adapter.rmdir) {
+      await this.adapter.rmdir(normalized, false);
+    } else {
+      await this.adapter.remove(normalized);
+    }
+    return true;
+  }
+
+  async renameFolder(oldPath: string, newPath: string): Promise<void> {
+    const from = normalizeVaultPath(oldPath);
+    const to = normalizeVaultPath(newPath);
+    if (!from || !to || from === to) return;
+
+    const fromExists = await this.folderExists(from);
+    const toExists = await this.folderExists(to);
+
+    if (fromExists && !toExists) {
+      await this.ensureParentDirs(to);
+      try {
+        await this.adapter.rename(from, to);
+        return;
+      } catch {
+        // Fallback to mkdir + rmdirIfEmpty if cross-path rename is unsupported
+      }
+    }
+
+    await this.mkdir(to);
+    if (fromExists) {
+      await this.rmdirIfEmpty(from);
+    }
   }
 
   async readBinary(path: string): Promise<ArrayBuffer> {
@@ -93,6 +157,32 @@ export class VaultFileSystem {
     }
 
     return results.sort();
+  }
+
+  async listFoldersRecursive(root = "", excludePrefixes: string[] = [".obsidian/"]): Promise<string[]> {
+    const normalizedRoot = root ? normalizeVaultPath(root) : "";
+    const results: string[] = [];
+    const queue: string[] = [normalizedRoot];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const listed = await this.adapter.list(current);
+
+      for (const folder of listed.folders) {
+        const norm = normalizeVaultPath(folder);
+        if (!norm || this.isExcluded(`${norm}/`, excludePrefixes)) {
+          continue;
+        }
+        results.push(norm);
+        queue.push(norm);
+      }
+    }
+
+    // Shallowest folders first so parent directories are created before children
+    return results.sort((a, b) => {
+      const depthDiff = a.split("/").length - b.split("/").length;
+      return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+    });
   }
 
   private async ensureParentDirs(normalizedPath: string): Promise<void> {

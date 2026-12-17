@@ -26,13 +26,13 @@ const PLATFORM_PREFIX = "__env/platform/";
 const CORE_SETTING_FILES = new Set([
   ".obsidian/app.json",
   ".obsidian/core-plugins.json",
-  ".obsidian/core-plugins-migration.json",
-  ".obsidian/community-plugins.json"
+  ".obsidian/core-plugins-migration.json"
 ]);
 
 const DEVICE_ONLY_FILES = new Set([
   ".obsidian/workspace.json",
-  ".obsidian/workspace-mobile.json"
+  ".obsidian/workspace-mobile.json",
+  ".obsidian/community-plugins.json"
 ]);
 
 export class EnvSyncMapper {

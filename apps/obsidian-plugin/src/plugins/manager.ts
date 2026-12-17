@@ -13,6 +13,7 @@ import type { RegistryTransport } from "../transport/http-client";
  * to isolate undocumented API calls and enable clean unit testing.
  */
 export interface ObsidianPluginHost {
+  isEnabled?(pluginId: string): boolean;
   reloadAndEnable(pluginId: string): Promise<void>;
   disableAndUnload(pluginId: string): Promise<void>;
 }
@@ -122,6 +123,15 @@ export class PluginDistributionManager {
     // 3. Anti-downgrade & already-installed check
     const currentVersion = await this.getInstalledVersion(release.pluginId);
     if (currentVersion === release.version) {
+      if (this.opts.host.isEnabled && !this.opts.host.isEnabled(release.pluginId)) {
+        try {
+          await this.opts.host.reloadAndEnable(release.pluginId);
+          summary.installed.push(`${release.pluginId}@${release.version}`);
+          return;
+        } catch {
+          // Best-effort re-enable
+        }
+      }
       summary.skipped.push(release.pluginId);
       return;
     }
@@ -261,7 +271,9 @@ export function createObsidianPluginHost(app: unknown): ObsidianPluginHost {
   interface InternalPlugins {
     loadManifests?: () => Promise<void>;
     enablePlugin?: (id: string) => Promise<void>;
+    enablePluginAndSave?: (id: string) => Promise<void>;
     disablePlugin?: (id: string) => Promise<void>;
+    disablePluginAndSave?: (id: string) => Promise<void>;
     unloadPlugin?: (id: string) => Promise<void>;
     enabledPlugins?: Set<string>;
   }
@@ -270,6 +282,9 @@ export function createObsidianPluginHost(app: unknown): ObsidianPluginHost {
     (app as { plugins?: InternalPlugins })?.plugins;
 
   return {
+    isEnabled(pluginId: string): boolean {
+      return Boolean(getInternal()?.enabledPlugins?.has(pluginId));
+    },
     async reloadAndEnable(pluginId: string): Promise<void> {
       const internal = getInternal();
       if (!internal) return;
@@ -277,12 +292,20 @@ export function createObsidianPluginHost(app: unknown): ObsidianPluginHost {
         await internal.disablePlugin?.(pluginId);
       }
       await internal.loadManifests?.();
-      await internal.enablePlugin?.(pluginId);
+      if (internal.enablePluginAndSave) {
+        await internal.enablePluginAndSave(pluginId);
+      } else {
+        await internal.enablePlugin?.(pluginId);
+      }
     },
     async disableAndUnload(pluginId: string): Promise<void> {
       const internal = getInternal();
       if (!internal) return;
-      await internal.disablePlugin?.(pluginId);
+      if (internal.disablePluginAndSave) {
+        await internal.disablePluginAndSave(pluginId);
+      } else {
+        await internal.disablePlugin?.(pluginId);
+      }
       await internal.unloadPlugin?.(pluginId);
     }
   };

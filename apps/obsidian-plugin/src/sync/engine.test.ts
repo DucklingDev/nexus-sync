@@ -5,6 +5,7 @@ import type {
   SyncChangesResponse
 } from "@nexus/protocol";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "../config/env-sync.js";
 import { MemorySyncStateStore } from "../storage/sync-state-store.js";
 import { type CrossPlatformAdapter, VaultFileSystem } from "../storage/vault-fs.js";
 import type { PushOutcome, SyncTransport } from "../transport/http-client.js";
@@ -34,6 +35,9 @@ class InMemoryAdapter implements CrossPlatformAdapter {
   async remove(path: string): Promise<void> {
     this.files.delete(path);
   }
+  async rmdir(path: string, _recursive: boolean): Promise<void> {
+    this.folders.delete(path);
+  }
   async rename(oldPath: string, newPath: string): Promise<void> {
     const f = this.files.get(oldPath);
     if (!f) throw new Error(`Not found: ${oldPath}`);
@@ -52,6 +56,12 @@ class InMemoryAdapter implements CrossPlatformAdapter {
       const rest = filePath.slice(prefix.length);
       if (!rest.includes("/")) files.push(filePath);
       else folders.add(prefix + rest.split("/")[0]!);
+    }
+    for (const folderPath of this.folders) {
+      if (!folderPath || !folderPath.startsWith(prefix)) continue;
+      const rest = folderPath.slice(prefix.length);
+      if (!rest) continue;
+      folders.add(prefix + rest.split("/")[0]!);
     }
     return { files, folders: Array.from(folders) };
   }
@@ -274,5 +284,90 @@ describe("SyncEngine (V0.2)", () => {
     await engine.syncAll();
 
     expect(blockedCount).toBe(3);
+  });
+
+  it("syncs empty folders across devices (create, nested, rename, delete, and safe non-empty delete)", async () => {
+    const server = new InMemoryServer();
+    const macAdapter = new InMemoryAdapter();
+    const phoneAdapter = new InMemoryAdapter();
+    const macFs = new VaultFileSystem(macAdapter);
+    const phoneFs = new VaultFileSystem(phoneAdapter);
+
+    const macEnv = new EnvSyncMapper("macos", () => DEFAULT_ENV_SYNC_CONFIG);
+    const phoneEnv = new EnvSyncMapper("android", () => DEFAULT_ENV_SYNC_CONFIG);
+
+    const mac = new SyncEngine({
+      vaultId: "Nexus",
+      deviceId: "dev-mac",
+      deviceName: "Mac",
+      vaultFs: macFs,
+      store: new MemorySyncStateStore(),
+      transport: server.forDevice("dev-mac"),
+      envMapper: macEnv
+    });
+
+    const phone = new SyncEngine({
+      vaultId: "Nexus",
+      deviceId: "dev-phone",
+      deviceName: "Phone",
+      vaultFs: phoneFs,
+      store: new MemorySyncStateStore(),
+      transport: server.forDevice("dev-phone"),
+      envMapper: phoneEnv
+    });
+
+    // Legacy v1.0.0 EnvSyncMapper safely ignores folder marker paths instead of writing __dir__ to disk
+    expect(phoneEnv.toLocalPath("__env/global/nexus-dirs/222")).toBeNull();
+
+    // 1. Mac creates empty top-level and nested folders
+    await macFs.mkdir("学习资料");
+    await macFs.mkdir("项目/2026/Q4");
+    await mac.syncAll();
+
+    // 2. Phone pulls and gets all empty folders without any hidden files
+    await phone.syncAll();
+    expect(await phoneFs.folderExists("学习资料")).toBe(true);
+    expect(await phoneFs.folderExists("项目/2026/Q4")).toBe(true);
+    expect(await phoneFs.listFilesRecursive("")).toEqual([]);
+
+    // 3. Mac renames empty folder
+    await macFs.rmdirIfEmpty("学习资料");
+    await macFs.mkdir("知识库");
+    await mac.enqueueFolderRename("学习资料", "知识库");
+    await mac.flushOutbox();
+
+    await phone.syncAll();
+    expect(await phoneFs.folderExists("知识库")).toBe(true);
+    expect(await phoneFs.folderExists("学习资料")).toBe(false);
+
+    // 4. Mac deletes empty folder
+    await macFs.rmdirIfEmpty("知识库");
+    await mac.enqueueFolderDelete("知识库");
+    await mac.flushOutbox();
+
+    await phone.syncAll();
+    expect(await phoneFs.folderExists("知识库")).toBe(false);
+
+    // 5. Safe non-empty protection: Phone adds a file in 项目/2026/Q4 while Mac deletes empty 项目/2026/Q4
+    await phoneFs.writeBinary("项目/2026/Q4/plan.md", enc("keep me"));
+    await macFs.rmdirIfEmpty("项目/2026/Q4");
+    await mac.enqueueFolderDelete("项目/2026/Q4");
+    await mac.flushOutbox();
+
+    await phone.pullChanges();
+    expect(await phoneFs.folderExists("项目/2026/Q4")).toBe(true);
+    expect(dec(await phoneFs.readBinary("项目/2026/Q4/plan.md"))).toBe("keep me");
+
+    // 6. Fast create "未命名" -> rename to "222" before flush coalesces cleanly without leaving "未命名"
+    await phoneFs.mkdir("未命名");
+    await phone.enqueueFolderCreate("未命名");
+    await phoneFs.rmdirIfEmpty("未命名");
+    await phoneFs.mkdir("222");
+    await phone.enqueueFolderRename("未命名", "222");
+    await phone.flushOutbox();
+
+    await mac.pullChanges();
+    expect(await macFs.folderExists("222")).toBe(true);
+    expect(await macFs.folderExists("未命名")).toBe(false);
   });
 });
