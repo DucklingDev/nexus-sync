@@ -406,6 +406,29 @@ func (s *Service) ListActiveFiles(ctx context.Context, vaultID string) ([]FileRe
 	return out, rows.Err()
 }
 
+func (s *Service) GetActiveFileByPath(ctx context.Context, vaultID, rawPath string) (*FileRecord, error) {
+	path, err := sanitizePath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	var f FileRecord
+	var deletedInt int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT file_id, vault_id, path, version, sha256, size, mtime, deleted, updated_by_device_id, updated_at
+		FROM files
+		WHERE vault_id = ? AND path = ? AND deleted = 0
+		LIMIT 1
+	`, vaultID, path).Scan(&f.FileID, &f.VaultID, &f.Path, &f.Version, &f.SHA256, &f.Size, &f.Mtime, &deletedInt, &f.UpdatedByDeviceID, &f.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.Deleted = deletedInt != 0
+	return &f, nil
+}
+
 func (s *Service) ListFileVersions(ctx context.Context, vaultID, fileID string) ([]FileVersionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT version, path, sha256, size, mtime, deleted, device_id, created_at
