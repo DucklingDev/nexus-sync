@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -108,6 +111,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleUpdateAdminSettings)
 	s.mux.HandleFunc("POST /api/v1/admin/gc", s.handleRunGC)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files", s.handleListFiles)
+	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/content", s.handleGetFileContent)
+	s.mux.HandleFunc("DELETE /api/v1/vaults/{vaultId}/files", s.handleDeleteFile)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/{fileId}/versions", s.handleListFileVersions)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/{fileId}/restore", s.handleRestoreFileVersion)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/backup", s.handleCreateBackup)
@@ -803,6 +808,140 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"vaultId": vaultID, "files": files})
+}
+
+func isProtectedSyncPath(p string) bool {
+	return strings.HasPrefix(p, ".obsidian/") || strings.HasPrefix(p, "__env/") || strings.HasPrefix(p, "__dir__/")
+}
+
+func detectPreviewContentType(path string, data []byte) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".ico":
+		return "image/x-icon"
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".ogv":
+		return "video/ogg"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg", ".oga", ".opus":
+		return "audio/ogg"
+	case ".flac":
+		return "audio/flac"
+	case ".aac":
+		return "audio/aac"
+	case ".pdf":
+		return "application/pdf"
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	if len(data) > 0 {
+		return http.DetectContentType(data)
+	}
+	return "application/octet-stream"
+}
+
+func (s *Server) handleGetFileContent(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdminOrDevice(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if reqPath == "" || isProtectedSyncPath(reqPath) {
+		writeError(w, http.StatusBadRequest, "invalid file path")
+		return
+	}
+	file, err := s.syncSvc.GetActiveFileByPath(r.Context(), vaultID, reqPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if file == nil {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	data, err := s.syncSvc.Blobs().Get(file.SHA256)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			writeError(w, http.StatusNotFound, "file content not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to read file content")
+		return
+	}
+	ct := detectPreviewContentType(file.Path, data)
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filepath.Base(file.Path)))
+	http.ServeContent(w, r, filepath.Base(file.Path), time.UnixMilli(file.Mtime), bytes.NewReader(data))
+}
+
+func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusUnauthorized, "admin login required")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if reqPath == "" || isProtectedSyncPath(reqPath) {
+		writeError(w, http.StatusBadRequest, "invalid file path")
+		return
+	}
+	file, err := s.syncSvc.GetActiveFileByPath(r.Context(), vaultID, reqPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if file == nil {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	res, err := s.syncSvc.PushFile(r.Context(), vaultID, "nexus-console", syncsvc.PushInput{
+		FileID:      file.FileID,
+		Path:        file.Path,
+		BaseVersion: file.Version,
+		SHA256:      file.SHA256,
+		Size:        0,
+		Mtime:       time.Now().UnixMilli(),
+		Deleted:     true,
+	})
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if res.Event.Seq > 0 {
+		s.hub.BroadcastExcept("", "sync.change", map[string]any{
+			"vaultId": vaultID,
+			"event":   res.Event,
+		})
+	}
+	s.hub.NotifyConsole()
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListFileVersions(w http.ResponseWriter, r *http.Request) {

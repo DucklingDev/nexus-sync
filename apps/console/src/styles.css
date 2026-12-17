@@ -935,3 +935,39 @@ tbody tr:hover td {
   .nav-branch,.nav-children {display:flex;align-items:center;gap:4px}
   .nav-children {margin:0;padding-left:4px}
 }
+
+/* Keep the navigation and page scrollable without persistent scroll rails. */
+html, body, .nav-list, .nav-group, .main-area { scrollbar-width: none; }
+html::-webkit-scrollbar, body::-webkit-scrollbar, .nav-list::-webkit-scrollbar,
+.nav-group::-webkit-scrollbar, .main-area::-webkit-scrollbar { display: none; }
+select.select {
+  appearance: none;
+  padding-right: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+  background-position: right 11px center;
+  background-repeat: no-repeat;
+  cursor: pointer;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+select.select:hover:not(:focus) { border-color: var(--border-strong); }
+@supports (appearance: base-select) {
+  select.select, select.select::picker(select) { appearance: base-select; }
+  select.select { align-items: center; }
+  select.select::picker-icon { display: none; }
+  select.select::picker(select) {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 11px;
+    box-shadow: var(--shadow-lg);
+    max-height: min(280px, 50vh);
+    margin-block: 5px;
+    padding: 5px;
+    scrollbar-width: none;
+  }
+  select.select option { padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+  select.select option:hover { background: var(--surface-hover); }
+  select.select option:checked { background: var(--accent-soft); color: var(--accent); }
+  select.select option::checkmark { order: 1; margin-left: auto; }
+}

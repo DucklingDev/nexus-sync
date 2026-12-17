@@ -1292,6 +1292,7 @@ export function App() {
               {overview?.vaults.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}
             </select>}
             <ModuleFrame key={activeModule.pluginId+activeModule.digest+selectedVault} info={activeModule} api={apiFetch}
+              apiBase={apiBase} token={token}
               revision={revision+manualRefresh} context={{vault:selectedVault,theme,section:activeModule.splitNavigation?section:undefined,
                 devices:(overview?.devices??[]).map(({id,name,online,platform})=>({id,name,online,platform}))}}/>
           </>}
