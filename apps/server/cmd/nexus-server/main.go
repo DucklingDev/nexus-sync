@@ -60,9 +60,10 @@ func main() {
 				report, err := backupSvc.RunGC(context.Background(), 5*time.Minute)
 				if err != nil {
 					log.Printf("scheduled GC failed: %v", err)
-				} else if report.PrunedVersions > 0 || report.PrunedBlobs > 0 || report.PrunedBackups > 0 {
-					log.Printf("scheduled GC complete: pruned %d versions, %d blobs, %d backups (freed %d bytes)",
-						report.PrunedVersions, report.PrunedBlobs, report.PrunedBackups, report.FreedBytes)
+				} else if report.PrunedVersions > 0 || report.PrunedBlobs > 0 || report.PrunedBackups > 0 || report.PrunedPluginVersions > 0 {
+					hub.NotifyConsole()
+					log.Printf("scheduled GC complete: pruned %d file versions, %d plugin versions, %d blobs, %d backups (freed %d bytes)",
+						report.PrunedVersions, report.PrunedPluginVersions, report.PrunedBlobs, report.PrunedBackups, report.FreedBytes)
 				}
 			case <-gcStop:
 				return

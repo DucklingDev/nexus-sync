@@ -68,6 +68,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /api/v1/admin/events", s.consoleEvents)
+	s.mux.HandleFunc("GET /api/v1/admin/modules", s.consoleModules)
+	s.mux.HandleFunc("GET /api/v1/admin/modules/{plugin}/{digest}", s.consoleDocument)
+	s.mux.HandleFunc("GET /api/v1/admin/modules/{plugin}/{digest}/storage/{vaultId}", s.consoleStorage)
+	s.mux.HandleFunc("PUT /api/v1/admin/modules/{plugin}/{digest}/storage/{vaultId}", s.consoleStorage)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegisterUser)
@@ -96,6 +101,8 @@ func (s *Server) routes() {
 
 	// V1.0 Admin, Version History, Restore & Backup endpoints
 	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
+	s.mux.HandleFunc("GET /api/v1/admin/ribbon/{vaultId}", s.ribbon)
+	s.mux.HandleFunc("PUT /api/v1/admin/ribbon/{vaultId}", s.ribbon)
 	s.mux.HandleFunc("GET /api/v1/admin/plugins", s.handleAdminPlugins)
 	s.mux.HandleFunc("GET /api/v1/admin/settings", s.handleGetAdminSettings)
 	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleUpdateAdminSettings)
@@ -200,6 +207,7 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.hub.NotifyConsole()
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -230,6 +238,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Disconnect(deviceID)
+	s.hub.NotifyConsole()
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "deviceId": deviceID})
 }
 
@@ -631,6 +640,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list activity")
 		return
 	}
+	usage, err := s.syncSvc.StorageUsage(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to measure storage")
+		return
+	}
 	totalFiles := 0
 	for _, v := range vaults {
 		totalFiles += v.FileCount
@@ -643,7 +657,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"devices":        devices,
 		"onlineDevices":  onlineCount,
 		"pluginCount":    len(plugins),
-		"storageBytes":   s.syncSvc.Blobs().TotalBytes(),
+		"storageBytes":   usage["total"],
+		"storageUsage":   usage,
 		"recentActivity": activity,
 		"serverTime":     time.Now().UTC().Format(time.RFC3339),
 	})
@@ -677,10 +692,12 @@ func (s *Server) handleGetAdminSettings(w http.ResponseWriter, r *http.Request) 
 		retention = s.backupSvc.GetRetentionPolicy(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bootstrapSecret":      secret,
-		"historyRetentionDays": retention.HistoryRetentionDays,
-		"maxVersionsPerFile":   retention.MaxVersionsPerFile,
-		"maxBackups":           retention.MaxBackups,
+		"bootstrapSecret":       secret,
+		"versionHistoryEnabled": retention.VersionHistoryEnabled,
+		"historyRetentionDays":  retention.HistoryRetentionDays,
+		"maxVersionsPerFile":    retention.MaxVersionsPerFile,
+		"maxPluginVersions":     retention.MaxPluginVersions,
+		"maxBackups":            retention.MaxBackups,
 	})
 }
 
@@ -690,10 +707,12 @@ func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		BootstrapSecret      *string `json:"bootstrapSecret"`
-		HistoryRetentionDays *int    `json:"historyRetentionDays"`
-		MaxVersionsPerFile   *int    `json:"maxVersionsPerFile"`
-		MaxBackups           *int    `json:"maxBackups"`
+		BootstrapSecret       *string `json:"bootstrapSecret"`
+		VersionHistoryEnabled *bool   `json:"versionHistoryEnabled"`
+		HistoryRetentionDays  *int    `json:"historyRetentionDays"`
+		MaxVersionsPerFile    *int    `json:"maxVersionsPerFile"`
+		MaxPluginVersions     *int    `json:"maxPluginVersions"`
+		MaxBackups            *int    `json:"maxBackups"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -711,19 +730,25 @@ func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if s.backupSvc != nil && (req.HistoryRetentionDays != nil || req.MaxVersionsPerFile != nil || req.MaxBackups != nil) {
+	if s.backupSvc != nil && (req.VersionHistoryEnabled != nil || req.HistoryRetentionDays != nil || req.MaxVersionsPerFile != nil || req.MaxPluginVersions != nil || req.MaxBackups != nil) {
 		cur := s.backupSvc.GetRetentionPolicy(r.Context())
+		if req.VersionHistoryEnabled != nil {
+			cur.VersionHistoryEnabled = *req.VersionHistoryEnabled
+		}
 		if req.HistoryRetentionDays != nil {
 			cur.HistoryRetentionDays = *req.HistoryRetentionDays
 		}
 		if req.MaxVersionsPerFile != nil {
 			cur.MaxVersionsPerFile = *req.MaxVersionsPerFile
 		}
+		if req.MaxPluginVersions != nil {
+			cur.MaxPluginVersions = *req.MaxPluginVersions
+		}
 		if req.MaxBackups != nil {
 			cur.MaxBackups = *req.MaxBackups
 		}
 		if err := s.backupSvc.SaveRetentionPolicy(r.Context(), cur); err != nil {
-			writeError(w, http.StatusBadRequest, "保留策略参数必须为大于等于 1 的整数")
+			writeError(w, http.StatusBadRequest, "插件保留数量不能为负数，其他保留数量至少为 1")
 			return
 		}
 	}
@@ -734,11 +759,13 @@ func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Reques
 		retention = s.backupSvc.GetRetentionPolicy(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"updated":              true,
-		"bootstrapSecret":      secret,
-		"historyRetentionDays": retention.HistoryRetentionDays,
-		"maxVersionsPerFile":   retention.MaxVersionsPerFile,
-		"maxBackups":           retention.MaxBackups,
+		"updated":               true,
+		"bootstrapSecret":       secret,
+		"versionHistoryEnabled": retention.VersionHistoryEnabled,
+		"historyRetentionDays":  retention.HistoryRetentionDays,
+		"maxVersionsPerFile":    retention.MaxVersionsPerFile,
+		"maxPluginVersions":     retention.MaxPluginVersions,
+		"maxBackups":            retention.MaxBackups,
 	})
 }
 
@@ -760,6 +787,7 @@ func (s *Server) handleRunGC(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hub.NotifyConsole()
 	writeJSON(w, http.StatusOK, report)
 }
 
@@ -836,6 +864,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hub.NotifyConsole()
 	writeJSON(w, http.StatusCreated, info)
 }
 

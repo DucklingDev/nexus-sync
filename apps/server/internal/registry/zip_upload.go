@@ -12,8 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"path"
 	"strings"
 	"time"
 )
@@ -71,38 +69,11 @@ func (s *Service) PublishFromZip(ctx context.Context, zipBytes []byte, channel s
 		return nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
 
-	var manifestBytes, mainBytes, stylesBytes []byte
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		// Ignore macOS __MACOSX metadata files
-		if strings.HasPrefix(f.Name, "__MACOSX/") {
-			continue
-		}
-		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
-		switch base {
-		case "manifest.json", "main.js", "styles.css":
-			rc, err := f.Open()
-			if err != nil {
-				return nil, fmt.Errorf("read %s from zip: %w", base, err)
-			}
-			content, readErr := io.ReadAll(io.LimitReader(rc, 30<<20))
-			_ = rc.Close()
-			if readErr != nil {
-				return nil, readErr
-			}
-			switch base {
-			case "manifest.json":
-				manifestBytes = content
-			case "main.js":
-				mainBytes = content
-			case "styles.css":
-				stylesBytes = content
-			}
-		}
+	files, err := readPackage(zr)
+	if err != nil {
+		return nil, err
 	}
-
+	manifestBytes, mainBytes, stylesBytes := files["manifest.json"], files["main.js"], files["styles.css"]
 	if len(manifestBytes) == 0 || len(mainBytes) == 0 {
 		return nil, errors.New("压缩包中缺少 manifest.json 或 main.js")
 	}
@@ -118,16 +89,22 @@ func (s *Service) PublishFromZip(ctx context.Context, zipBytes []byte, channel s
 		m.Name = m.ID
 	}
 
-	if overwrite {
-		// Remove existing release with same version so developer can re-upload same version easily
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM plugin_releases WHERE plugin_id = ? AND version = ?`, m.ID, m.Version)
-		col := "active_stable_version"
-		if channel == "dev" {
-			col = "active_dev_version"
-		}
-		_, _ = s.db.ExecContext(ctx, fmt.Sprintf(`UPDATE plugins SET %s = '' WHERE plugin_id = ? AND %s = ?`, col, col), m.ID, m.Version)
+	module, err := readModule(manifestBytes, files)
+	if err != nil {
+		return nil, err
 	}
-
+	if module != nil {
+		// Bind the web document to the signed manifest, without adding it to the client bundle.
+		var manifest map[string]json.RawMessage
+		if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+			return nil, err
+		}
+		manifest["nexusConsoleSHA256"], _ = json.Marshal(module.Digest)
+		manifestBytes, err = json.Marshal(manifest)
+		if err != nil {
+			return nil, err
+		}
+	}
 	pubHex, privKey, err := s.GetOrCreateServerSigningKey(ctx)
 	if err != nil {
 		return nil, err
@@ -152,6 +129,7 @@ func (s *Service) PublishFromZip(ctx context.Context, zipBytes []byte, channel s
 	sigHex := hex.EncodeToString(ed25519.Sign(privKey, []byte(canonical)))
 
 	input := PublishInput{
+		module: module, overwrite: overwrite,
 		PluginID:         m.ID,
 		Name:             m.Name,
 		Description:      m.Description,

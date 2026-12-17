@@ -283,12 +283,16 @@ func (s *Service) ListChanges(ctx context.Context, vaultID string, sinceSeq int6
 		limit = 500
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, vault_id, file_id, action, path, old_path, version, sha256, size, mtime, deleted, device_id, created_at
-		FROM sync_events
+		SELECT seq, vault_id, file_id, action, path, old_path, version, sha256, size, mtime, deleted, device_id, created_at,
+        e.deleted = 0 AND EXISTS (
+            SELECT 1 FROM files f WHERE f.file_id=e.file_id AND f.version>e.version
+        ) AND NOT EXISTS (
+            SELECT 1 FROM file_versions v WHERE v.vault_id=e.vault_id AND v.file_id=e.file_id AND v.version=e.version
+        )
+        FROM sync_events e
 		WHERE vault_id = ? AND seq > ?
 		ORDER BY seq ASC
-		LIMIT ?
-	`, vaultID, sinceSeq, limit)
+		`, vaultID, sinceSeq)
 	if err != nil {
 		return nil, fmt.Errorf("query changes: %w", err)
 	}
@@ -296,16 +300,33 @@ func (s *Service) ListChanges(ctx context.Context, vaultID string, sinceSeq int6
 
 	changes := make([]ChangeEvent, 0)
 	latestSeq := sinceSeq
-	for rows.Next() {
+	// Obsolete events without a retained blob cannot be downloaded by offline
+	// devices. Carry skipped renames into the next deliverable change.
+	origins := map[string]string{}
+	for len(changes) < limit && rows.Next() {
+		var superseded bool
 		var e ChangeEvent
 		var deletedInt int
-		if err := rows.Scan(&e.Seq, &e.VaultID, &e.FileID, &e.Action, &e.Path, &e.OldPath, &e.Version, &e.SHA256, &e.Size, &e.Mtime, &deletedInt, &e.DeviceID, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.Seq, &e.VaultID, &e.FileID, &e.Action, &e.Path, &e.OldPath, &e.Version, &e.SHA256, &e.Size, &e.Mtime, &deletedInt, &e.DeviceID, &e.CreatedAt, &superseded); err != nil {
 			return nil, err
 		}
 		e.Deleted = deletedInt != 0
-		if e.Seq > latestSeq {
-			latestSeq = e.Seq
+		if superseded {
+			if e.OldPath != "" && origins[e.FileID] == "" {
+				origins[e.FileID] = e.OldPath
+			}
+			continue
 		}
+		if old := origins[e.FileID]; old != "" {
+			delete(origins, e.FileID)
+			if !e.Deleted {
+				e.Action, e.OldPath = "rename", old
+				if old == e.Path {
+					e.Action, e.OldPath = "upsert", ""
+				}
+			}
+		}
+		latestSeq = e.Seq
 		changes = append(changes, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -514,8 +535,9 @@ func findActiveByPath(ctx context.Context, tx *sql.Tx, vaultID, path string) (*F
 func insertVersion(ctx context.Context, tx *sql.Tx, vaultID, fileID string, version int64, path, sha string, size, mtime int64, deletedInt int, deviceID, createdAt string) error {
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO file_versions (vault_id, file_id, version, path, sha256, size, mtime, deleted, device_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, vaultID, fileID, version, path, sha, size, mtime, deletedInt, deviceID, createdAt)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'version_history_enabled' AND value = '0')
+    `, vaultID, fileID, version, path, sha, size, mtime, deletedInt, deviceID, createdAt)
 	return err
 }
 
