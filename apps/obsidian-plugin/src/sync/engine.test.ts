@@ -286,7 +286,7 @@ describe("SyncEngine (V0.2)", () => {
     expect(blockedCount).toBe(3);
   });
 
-  it.each(["upload", "pull", "scan", "nonempty"])("keeps folder renames across %s", async (phase) => {
+  function folderDevices() {
     const server = new InMemoryServer();
     const phoneFs = new VaultFileSystem(new InMemoryAdapter());
     const macFs = new VaultFileSystem(new InMemoryAdapter());
@@ -299,6 +299,110 @@ describe("SyncEngine (V0.2)", () => {
       vaultId: "Nexus", deviceId: "mac", deviceName: "Mac", vaultFs: macFs,
       store: new MemorySyncStateStore(), transport: server.forDevice("mac")
     });
+    return { server, phone, phoneFs, mac, macFs, transport };
+  }
+
+  it.each(["ordinary", "immediate", "rename", "scan", "nested", "upload", "rename-upload", "rapid"])(
+    "propagates a phone folder deletion to Mac during %s",
+    async (phase) => {
+      const { phone, phoneFs, mac, macFs, transport } = folderDevices();
+      const remove = async (path: string) => {
+        expect(await phoneFs.rmdirIfEmpty(path)).toBe(true);
+        await phone.enqueueFolderDelete(path);
+      };
+      if (phase === "immediate") {
+        await macFs.mkdir("原名");
+        await mac.syncAll();
+        await phone.pullChanges();
+      } else {
+        await phoneFs.mkdir(phase === "nested" ? "原名/子目录" : "原名");
+        if (phase === "upload" || phase === "rename-upload") {
+          const push = transport.pushFile;
+          transport.pushFile = async (v, request) => {
+            transport.pushFile = push;
+            if (phase === "rename-upload") {
+              await phoneFs.renameFolder("原名", "新名");
+              await phone.enqueueFolderRename("原名", "新名");
+              await remove("新名");
+            } else await remove("原名");
+            return push(v, request);
+          };
+        }
+        await phone.syncAll();
+        await mac.pullChanges();
+      }
+      if (phase === "rename" || phase === "scan" || phase === "rapid") {
+        await phoneFs.renameFolder("原名", "新名");
+        const rename = phone.enqueueFolderRename("原名", "新名");
+        if (phase !== "rapid") await rename;
+        await remove("新名");
+        await rename;
+      } else if (phase === "nested") {
+        await phoneFs.rmdirIfEmpty("原名/子目录");
+        await remove("原名");
+        await phone.enqueueFolderDelete("原名/子目录");
+      } else if (phase !== "upload" && phase !== "rename-upload") {
+        await remove("原名");
+      }
+      if (phase === "scan") await phone.syncAll();
+      else await phone.flushOutbox();
+      await mac.pullChanges();
+      expect(await macFs.listFoldersRecursive("")).toEqual([]);
+      await mac.syncAll();
+      await phone.syncAll();
+      expect(await phoneFs.listFoldersRecursive("")).toEqual([]);
+    }
+  );
+
+  it("syncs a move into mobile trash via realtime events", async () => {
+    const { server, phone, phoneFs, mac, macFs } = folderDevices();
+    await phoneFs.mkdir("工作");
+    await phone.syncAll();
+    await mac.pullChanges();
+    await phoneFs.renameFolder("工作", ".trash/工作");
+    await phone.enqueueFolderRename("工作", ".trash/工作");
+    await phone.flushOutbox();
+    const events = (await server.listChanges("Nexus", 1)).changes;
+    expect(events).toHaveLength(1);
+    expect(events[0]?.deleted).toBe(true);
+    await mac.handleRealtimeEvent(events[0]!);
+    expect(await macFs.folderExists("工作")).toBe(false);
+    expect(await phoneFs.folderExists(".trash/工作")).toBe(true);
+  });
+
+  it("retries an empty parent when child deletion arrives in a later batch", async () => {
+    const { phone, phoneFs, mac, macFs } = folderDevices();
+    await phoneFs.mkdir("工作/子目录");
+    await phone.syncAll();
+    await mac.pullChanges();
+    await phoneFs.rmdirIfEmpty("工作/子目录");
+    await phoneFs.rmdirIfEmpty("工作");
+    await phone.enqueueFolderDelete("工作");
+    await phone.flushOutbox();
+    await mac.pullChanges();
+    expect(await macFs.folderExists("工作/子目录")).toBe(true);
+    await phone.enqueueFolderDelete("工作/子目录");
+    await phone.flushOutbox();
+    await mac.pullChanges();
+    expect(await macFs.folderExists("工作")).toBe(false);
+  });
+
+  it("keeps a recreated folder when a stale delete is queued", async () => {
+    const { phone, phoneFs, mac, macFs } = folderDevices();
+    await phoneFs.mkdir("工作");
+    await phone.syncAll();
+    await mac.pullChanges();
+    await phoneFs.rmdirIfEmpty("工作");
+    await phone.enqueueFolderDelete("工作");
+    await phoneFs.mkdir("工作");
+    await phone.enqueueFolderCreate("工作");
+    await phone.flushOutbox();
+    await mac.pullChanges();
+    expect(await macFs.folderExists("工作")).toBe(true);
+  });
+
+  it.each(["upload", "pull", "scan", "nonempty"])("keeps folder renames across %s", async (phase) => {
+    const { phone, phoneFs, mac, macFs, transport } = folderDevices();
     const rename = async () => {
       await phoneFs.renameFolder("未命名", "工作");
       await phone.enqueueFolderRename("未命名", "工作");
