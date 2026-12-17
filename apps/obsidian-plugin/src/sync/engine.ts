@@ -27,14 +27,31 @@ export interface SyncEngineOptions {
   onSyncActivity?: (message: string) => void;
 }
 
-const DEFAULT_EXCLUDES = [".obsidian/", ".git/", ".trash/"];
+const DEFAULT_EXCLUDES = [".obsidian/", ".git/", ".trash/", "__dir__/"];
+export const FOLDER_MARKER_PREFIX = "__env/global/nexus-dirs/";
+const FOLDER_MARKER_BYTES = encodeUtf8("nexus-dir");
+
+export function isFolderMarkerPath(path: string): boolean {
+  return path.startsWith(FOLDER_MARKER_PREFIX);
+}
+
+export function toFolderMarkerPath(folderPath: string): string {
+  return `${FOLDER_MARKER_PREFIX}${normalizeVaultPath(folderPath)}`;
+}
+
+export function fromFolderMarkerPath(markerPath: string): string {
+  return markerPath.slice(FOLDER_MARKER_PREFIX.length);
+}
 
 export class SyncEngine {
   private readonly excludePrefixes: string[];
   private readonly bulkDeleteThreshold: number;
-  private readonly suppressedPaths = new Set<string>();
+  private readonly suppressedPaths = new Map<string, number>();
   private syncing = false;
   private pendingResync = false;
+  private flushing = false;
+  private pendingFlush = false;
+  private realtimeQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: SyncEngineOptions) {
     this.excludePrefixes = opts.excludePrefixes ?? DEFAULT_EXCLUDES;
@@ -43,6 +60,11 @@ export class SyncEngine {
 
   isExcluded(rawPath: string): boolean {
     const path = normalizeVaultPath(rawPath);
+    if (isFolderMarkerPath(path)) {
+      const folderPath = fromFolderMarkerPath(path);
+      if (!folderPath) return true;
+      return this.excludePrefixes.some((prefix) => `${folderPath}/`.startsWith(prefix));
+    }
     if (path.startsWith(".obsidian/") && this.opts.envMapper) {
       return this.opts.envMapper.toRemotePath(path) === null;
     }
@@ -50,6 +72,9 @@ export class SyncEngine {
   }
 
   private toRemotePath(localPath: string): string | null {
+    if (isFolderMarkerPath(localPath)) {
+      return localPath;
+    }
     if (this.opts.envMapper) {
       return this.opts.envMapper.toRemotePath(localPath);
     }
@@ -57,6 +82,9 @@ export class SyncEngine {
   }
 
   private toLocalPath(remotePath: string): string | null {
+    if (isFolderMarkerPath(remotePath)) {
+      return remotePath;
+    }
     if (this.opts.envMapper) {
       return this.opts.envMapper.toLocalPath(remotePath);
     }
@@ -64,12 +92,13 @@ export class SyncEngine {
   }
 
   isSuppressed(rawPath: string): boolean {
-    return this.suppressedPaths.has(normalizeVaultPath(rawPath));
+    const expiry = this.suppressedPaths.get(normalizeVaultPath(rawPath));
+    return expiry !== undefined && expiry > Date.now();
   }
 
-  async enqueueUpsert(rawPath: string): Promise<void> {
+  async enqueueUpsert(rawPath: string, bypassSuppression = false): Promise<void> {
     const path = normalizeVaultPath(rawPath);
-    if (this.isExcluded(path) || this.suppressedPaths.has(path)) return;
+    if (this.isExcluded(path) || (!bypassSuppression && this.isSuppressed(path))) return;
 
     const existing = await this.opts.store.getFileByPath(path);
     await this.opts.store.enqueueOp({
@@ -84,9 +113,24 @@ export class SyncEngine {
   async enqueueRename(rawOldPath: string, rawNewPath: string): Promise<void> {
     const oldPath = normalizeVaultPath(rawOldPath);
     const newPath = normalizeVaultPath(rawNewPath);
-    if (this.isExcluded(newPath) || this.suppressedPaths.has(newPath)) return;
+    if (this.isExcluded(newPath) || this.isSuppressed(newPath)) return;
 
+    // Coalesce an unsent create/upsert of oldPath (e.g. Obsidian creates "未命名" then user renames to "222")
+    const pendingOps = await this.opts.store.listOps();
+    const unsentCreate = pendingOps.find((op) => op.kind === "upsert" && op.path === oldPath && !op.fileId);
     const existing = await this.opts.store.getFileByPath(oldPath);
+
+    if (unsentCreate && !existing) {
+      await this.opts.store.removeOp(unsentCreate.id);
+      await this.opts.store.enqueueOp({
+        id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        kind: "upsert",
+        path: newPath,
+        createdAt: Date.now()
+      });
+      return;
+    }
+
     await this.opts.store.enqueueOp({
       id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       kind: "rename",
@@ -97,9 +141,17 @@ export class SyncEngine {
     });
   }
 
-  async enqueueDelete(rawPath: string): Promise<void> {
+  async enqueueDelete(rawPath: string, bypassSuppression = false): Promise<void> {
     const path = normalizeVaultPath(rawPath);
-    if (this.isExcluded(path) || this.suppressedPaths.has(path)) return;
+    if (this.isExcluded(path) || (!bypassSuppression && this.isSuppressed(path))) return;
+
+    // Cancel any unsent upsert for this path before it gets pushed
+    const pendingOps = await this.opts.store.listOps();
+    for (const op of pendingOps) {
+      if ((op.kind === "upsert" || op.kind === "rename") && op.path === path && !op.fileId) {
+        await this.opts.store.removeOp(op.id);
+      }
+    }
 
     const existing = await this.opts.store.getFileByPath(path);
     if (!existing) return;
@@ -111,6 +163,25 @@ export class SyncEngine {
       fileId: existing.fileId,
       createdAt: Date.now()
     });
+  }
+
+  async enqueueFolderCreate(rawFolderPath: string): Promise<void> {
+    const norm = normalizeVaultPath(rawFolderPath);
+    if (!norm) return;
+    await this.enqueueUpsert(toFolderMarkerPath(norm));
+  }
+
+  async enqueueFolderRename(rawOldPath: string, rawNewPath: string): Promise<void> {
+    const oldNorm = normalizeVaultPath(rawOldPath);
+    const newNorm = normalizeVaultPath(rawNewPath);
+    if (!oldNorm || !newNorm) return;
+    await this.enqueueRename(toFolderMarkerPath(oldNorm), toFolderMarkerPath(newNorm));
+  }
+
+  async enqueueFolderDelete(rawFolderPath: string): Promise<void> {
+    const norm = normalizeVaultPath(rawFolderPath);
+    if (!norm) return;
+    await this.enqueueDelete(toFolderMarkerPath(norm));
   }
 
   /**
@@ -158,11 +229,15 @@ export class SyncEngine {
 
   async handleRealtimeEvent(event: SyncChangeEvent): Promise<void> {
     if (event.vaultId !== this.opts.vaultId) return;
-    await this.applyRemoteEvent(event);
-    const currentSeq = await this.opts.store.getLastSeq(this.opts.vaultId);
-    if (event.seq > currentSeq) {
-      await this.opts.store.setLastSeq(this.opts.vaultId, event.seq);
-    }
+    const task = this.realtimeQueue.then(async () => {
+      await this.applyRemoteEvent(event);
+      const currentSeq = await this.opts.store.getLastSeq(this.opts.vaultId);
+      if (event.seq > currentSeq) {
+        await this.opts.store.setLastSeq(this.opts.vaultId, event.seq);
+      }
+    });
+    this.realtimeQueue = task.catch(() => {});
+    return task;
   }
 
   async scanLocalVault(): Promise<void> {
@@ -170,8 +245,10 @@ export class SyncEngine {
     const envFiles = this.opts.envMapper
       ? await this.opts.envMapper.listSyncableEnvFiles(this.opts.vaultFs)
       : [];
+    const localFolders = await this.opts.vaultFs.listFoldersRecursive("", this.excludePrefixes);
+    const folderMarkers = localFolders.map((folder) => toFolderMarkerPath(folder));
     const localFiles = [...contentFiles, ...envFiles];
-    const localSet = new Set(localFiles);
+    const localSet = new Set([...localFiles, ...folderMarkers]);
     const trackedFiles = await this.opts.store.listFiles();
 
     // Detect new or modified local files (e.g. edited while offline)
@@ -180,32 +257,53 @@ export class SyncEngine {
       if (!meta) continue;
       const tracked = await this.opts.store.getFileByPath(path);
       if (!tracked || tracked.sha256 !== meta.sha256) {
-        await this.enqueueUpsert(path);
+        await this.enqueueUpsert(path, true);
       }
     }
 
-    // Detect locally deleted files
+    // Detect new local folders (including empty folders)
+    for (const markerPath of folderMarkers) {
+      const tracked = await this.opts.store.getFileByPath(markerPath);
+      if (!tracked || tracked.deleted) {
+        await this.enqueueUpsert(markerPath, true);
+      }
+    }
+
+    // Detect locally deleted files and folders
     for (const tracked of trackedFiles) {
       if (!tracked.deleted && !localSet.has(tracked.path)) {
-        await this.enqueueDelete(tracked.path);
+        await this.enqueueDelete(tracked.path, true);
       }
     }
   }
 
   async flushOutbox(): Promise<void> {
-    const ops = await this.opts.store.listOps();
-    if (ops.length === 0) return;
-
-    // Bulk delete protection
-    const deleteOps = ops.filter((op) => op.kind === "delete");
-    if (deleteOps.length > this.bulkDeleteThreshold) {
-      this.opts.onBulkDeleteBlocked?.(deleteOps.length);
+    if (this.flushing) {
+      this.pendingFlush = true;
       return;
     }
+    this.flushing = true;
+    try {
+      const ops = await this.opts.store.listOps();
+      if (ops.length === 0) return;
 
-    for (const op of ops) {
-      await this.processOp(op);
-      await this.opts.store.removeOp(op.id);
+      // Bulk delete protection
+      const deleteOps = ops.filter((op) => op.kind === "delete");
+      if (deleteOps.length > this.bulkDeleteThreshold) {
+        this.opts.onBulkDeleteBlocked?.(deleteOps.length);
+        return;
+      }
+
+      for (const op of ops) {
+        await this.processOp(op);
+        await this.opts.store.removeOp(op.id);
+      }
+    } finally {
+      this.flushing = false;
+      if (this.pendingFlush) {
+        this.pendingFlush = false;
+        await this.flushOutbox();
+      }
     }
   }
 
@@ -236,6 +334,90 @@ export class SyncEngine {
           baseText: undefined
         });
         await this.advanceSeq(outcome.result.seq);
+      }
+      return;
+    }
+
+    // Folder marker upsert / rename (syncs empty directories cleanly without writing hidden files)
+    if (isFolderMarkerPath(op.path)) {
+      const folderPath = fromFolderMarkerPath(op.path);
+      if (!(await this.opts.vaultFs.folderExists(folderPath))) return;
+
+      const markerSha = await sha256Hex(FOLDER_MARKER_BYTES);
+      const tracked =
+        (op.fileId ? await this.opts.store.getFileById(op.fileId) : null) ??
+        (op.oldPath ? await this.opts.store.getFileByPath(op.oldPath) : null) ??
+        (await this.opts.store.getFileByPath(op.path));
+
+      if (tracked && !tracked.deleted && tracked.path === op.path && tracked.sha256 === markerSha) {
+        return;
+      }
+
+      await this.opts.transport.putBlob(this.opts.vaultId, markerSha, FOLDER_MARKER_BYTES);
+
+      const outcome = await this.opts.transport.pushFile(this.opts.vaultId, {
+        fileId: tracked?.fileId,
+        path: op.path,
+        oldPath: op.oldPath,
+        baseVersion: tracked?.version ?? 0,
+        sha256: markerSha,
+        size: FOLDER_MARKER_BYTES.byteLength,
+        mtime: Date.now(),
+        deleted: false
+      });
+
+      if (outcome.ok) {
+        const record = outcome.result.file;
+        await this.opts.store.putFile({
+          fileId: record.fileId,
+          path: op.path,
+          version: record.version,
+          sha256: record.sha256,
+          size: record.size,
+          mtime: record.mtime,
+          deleted: false
+        });
+        await this.advanceSeq(outcome.result.seq);
+        this.opts.onSyncActivity?.(`Synced folder ${folderPath}`);
+        return;
+      }
+
+      // Folder conflict: if server already has this folder active, just adopt its record;
+      // if server had it deleted, retry creating on top of serverFile.version.
+      const serverFile = outcome.conflict.serverFile;
+      if (!serverFile.deleted) {
+        await this.opts.store.putFile({
+          fileId: serverFile.fileId,
+          path: op.path,
+          version: serverFile.version,
+          sha256: serverFile.sha256,
+          size: serverFile.size,
+          mtime: serverFile.mtime,
+          deleted: false
+        });
+        return;
+      }
+
+      const retry = await this.opts.transport.pushFile(this.opts.vaultId, {
+        fileId: serverFile.fileId,
+        path: op.path,
+        baseVersion: serverFile.version,
+        sha256: markerSha,
+        size: FOLDER_MARKER_BYTES.byteLength,
+        mtime: Date.now(),
+        deleted: false
+      });
+      if (retry.ok) {
+        await this.opts.store.putFile({
+          fileId: retry.result.file.fileId,
+          path: op.path,
+          version: retry.result.file.version,
+          sha256: retry.result.file.sha256,
+          size: retry.result.file.size,
+          mtime: retry.result.file.mtime,
+          deleted: false
+        });
+        await this.advanceSeq(retry.result.seq);
       }
       return;
     }
@@ -381,7 +563,7 @@ export class SyncEngine {
     }
 
     const localPath = this.toLocalPath(event.path);
-    if (!localPath) {
+    if (!localPath || localPath.startsWith("__dir__/")) {
       return;
     }
     const localOldPath = event.oldPath ? this.toLocalPath(event.oldPath) ?? undefined : undefined;
@@ -392,6 +574,62 @@ export class SyncEngine {
       (await this.opts.store.getFileByPath(localPath));
 
     if (tracked && tracked.version >= event.version) {
+      return;
+    }
+
+    // Handle virtual folder marker events (empty folder create / rename / delete)
+    if (isFolderMarkerPath(localPath)) {
+      const folderPath = fromFolderMarkerPath(localPath);
+      if (event.deleted || event.action === "delete") {
+        const targetFolder = tracked && isFolderMarkerPath(tracked.path)
+          ? fromFolderMarkerPath(tracked.path)
+          : folderPath;
+        await this.withSuppressed(localPath, async () => {
+          await this.opts.vaultFs.rmdirIfEmpty(targetFolder);
+        });
+        await this.opts.store.putFile({
+          fileId: event.fileId,
+          path: localPath,
+          version: event.version,
+          sha256: event.sha256,
+          size: 0,
+          mtime: event.mtime,
+          deleted: true
+        });
+        this.opts.onSyncActivity?.(`Deleted folder ${targetFolder} (remote)`);
+        return;
+      }
+
+      const prevMarkerPath =
+        localOldPath && isFolderMarkerPath(localOldPath)
+          ? localOldPath
+          : tracked && isFolderMarkerPath(tracked.path) && tracked.path !== localPath
+            ? tracked.path
+            : null;
+
+      if (prevMarkerPath) {
+        const oldFolder = fromFolderMarkerPath(prevMarkerPath);
+        await this.withSuppressed(prevMarkerPath, async () => {
+          await this.withSuppressed(localPath, async () => {
+            await this.opts.vaultFs.renameFolder(oldFolder, folderPath);
+          });
+        });
+      } else {
+        await this.withSuppressed(localPath, async () => {
+          await this.opts.vaultFs.mkdir(folderPath);
+        });
+      }
+
+      await this.opts.store.putFile({
+        fileId: event.fileId,
+        path: localPath,
+        version: event.version,
+        sha256: event.sha256,
+        size: event.size,
+        mtime: event.mtime,
+        deleted: false
+      });
+      this.opts.onSyncActivity?.(`Synced folder ${folderPath}`);
       return;
     }
 
@@ -451,7 +689,7 @@ export class SyncEngine {
             deleted: false,
             baseText: decodeUtf8(remoteBytes)
           });
-          await this.enqueueUpsert(localPath);
+          await this.enqueueUpsert(localPath, true);
           return;
         }
       }
@@ -489,11 +727,12 @@ export class SyncEngine {
 
   private async withSuppressed(path: string, fn: () => Promise<void>): Promise<void> {
     const norm = normalizeVaultPath(path);
-    this.suppressedPaths.add(norm);
+    // Keep suppression active briefly after adapter write/mkdir/rmdir so delayed Obsidian vault events don't echo back
+    this.suppressedPaths.set(norm, Date.now() + 60_000);
     try {
       await fn();
     } finally {
-      this.suppressedPaths.delete(norm);
+      this.suppressedPaths.set(norm, Date.now() + 400);
     }
   }
 }

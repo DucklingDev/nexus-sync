@@ -1,6 +1,6 @@
 import type { WSSyncChangePayload } from "@nexus/protocol";
 import type { NexusSDK } from "@nexus/sdk";
-import { Notice, Plugin, TFile } from "obsidian";
+import { Notice, Plugin, TFile, TFolder } from "obsidian";
 import { DEFAULT_ENV_SYNC_CONFIG, EnvSyncMapper } from "./config/env-sync";
 import { DEFAULT_SETTINGS, type NexusSyncSettings } from "./config/settings";
 import { detectDevicePlatform } from "./devices/platform";
@@ -206,8 +206,15 @@ export default class NexusSyncPlugin extends Plugin {
   private registerVaultWatchers(): void {
     this.registerEvent(
       this.app.vault.on("create", (file) => {
-        if (file instanceof TFile && this.syncEngine) {
+        if (!this.syncEngine) return;
+        if (file instanceof TFile) {
           void this.syncEngine.enqueueUpsert(file.path).then(() => this.scheduleFlush());
+        } else if (file instanceof TFolder && file.path && file.path !== "/") {
+          const baseName = file.name.trim();
+          const isDefaultUntitled = /^(未命名|Untitled)(\s+\d+)?$/i.test(baseName);
+          void this.syncEngine
+            .enqueueFolderCreate(file.path)
+            .then(() => this.scheduleFlush(isDefaultUntitled ? 3000 : 500));
         }
       })
     );
@@ -222,22 +229,28 @@ export default class NexusSyncPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file instanceof TFile && this.syncEngine) {
+        if (!this.syncEngine) return;
+        if (file instanceof TFile) {
           void this.syncEngine.enqueueDelete(file.path).then(() => this.scheduleFlush());
+        } else if (file instanceof TFolder && file.path && file.path !== "/") {
+          void this.syncEngine.enqueueFolderDelete(file.path).then(() => this.scheduleFlush());
         }
       })
     );
 
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof TFile && this.syncEngine) {
+        if (!this.syncEngine) return;
+        if (file instanceof TFile) {
           void this.syncEngine.enqueueRename(oldPath, file.path).then(() => this.scheduleFlush());
+        } else if (file instanceof TFolder && file.path && file.path !== "/") {
+          void this.syncEngine.enqueueFolderRename(oldPath, file.path).then(() => this.scheduleFlush());
         }
       })
     );
   }
 
-  private scheduleFlush(): void {
+  private scheduleFlush(delayMs = 500): void {
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
     }
@@ -246,7 +259,7 @@ export default class NexusSyncPlugin extends Plugin {
       if (this.connectionState === "connected") {
         void this.syncEngine?.flushOutbox();
       }
-    }, 500);
+    }, delayMs);
   }
 
   async syncNow(): Promise<void> {

@@ -3,7 +3,11 @@ import { buildPluginSigningPayload, bytesToHex, sha256Hex } from "@nexus/shared"
 import { describe, expect, it } from "vitest";
 import { type CrossPlatformAdapter, VaultFileSystem } from "../storage/vault-fs.js";
 import type { RegistryTransport } from "../transport/http-client.js";
-import { type ObsidianPluginHost, PluginDistributionManager } from "./manager.js";
+import {
+  type ObsidianPluginHost,
+  PluginDistributionManager,
+  createObsidianPluginHost
+} from "./manager.js";
 
 class InMemoryAdapter implements CrossPlatformAdapter {
   readonly files = new Map<string, { data: ArrayBuffer; mtime: number }>();
@@ -142,5 +146,31 @@ describe("PluginDistributionManager (V0.3)", () => {
     const s2 = await manager.reconcile();
     expect(s2.rolledBack).toEqual(["nexus-english"]);
     expect(dec(await vaultFs.readBinary(".obsidian/plugins/nexus-english/main.js"))).toBe("console.log('v1');");
+  });
+
+  it("persists enabled state via enablePluginAndSave/disablePluginAndSave and re-enables disabled desired plugins", async () => {
+    const calls: string[] = [];
+    const enabledPlugins = new Set<string>();
+    const fakeApp = {
+      plugins: {
+        enabledPlugins,
+        loadManifests: async () => { calls.push("loadManifests"); },
+        enablePlugin: async (id: string) => { calls.push(`enablePlugin:${id}`); enabledPlugins.add(id); },
+        enablePluginAndSave: async (id: string) => { calls.push(`enablePluginAndSave:${id}`); enabledPlugins.add(id); },
+        disablePlugin: async (id: string) => { calls.push(`disablePlugin:${id}`); enabledPlugins.delete(id); },
+        disablePluginAndSave: async (id: string) => { calls.push(`disablePluginAndSave:${id}`); enabledPlugins.delete(id); },
+        unloadPlugin: async (id: string) => { calls.push(`unloadPlugin:${id}`); }
+      }
+    };
+
+    const host = createObsidianPluginHost(fakeApp);
+    expect(host.isEnabled?.("nexus-inbox")).toBe(false);
+    await host.reloadAndEnable("nexus-inbox");
+    expect(host.isEnabled?.("nexus-inbox")).toBe(true);
+    expect(calls).toContain("enablePluginAndSave:nexus-inbox");
+
+    await host.disableAndUnload("nexus-inbox");
+    expect(host.isEnabled?.("nexus-inbox")).toBe(false);
+    expect(calls).toContain("disablePluginAndSave:nexus-inbox");
   });
 });
