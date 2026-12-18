@@ -172,21 +172,23 @@ export default class NexusSyncPlugin extends Plugin {
     this.wsClient?.disconnect();
   }
 
-  private deferPolicy?: (path:string)=>boolean;
+  private deferPolicies = new Set<(path: string) => boolean>();
 
   private publishSDK(): void {
     const engine = () => {
       if (!this.syncEngine || window.__NEXUS_SDK__ !== this.sdk) throw Error("请先连接 Nexus Sync");
       return this.syncEngine;
     };
-    const fileCache:NexusFileCache = {
-      register:fn=>{
-        this.deferPolicy=fn;
-        return ()=>{if(this.deferPolicy===fn)this.deferPolicy=undefined};
+    const fileCache: NexusFileCache = {
+      register: (fn) => {
+        this.deferPolicies.add(fn);
+        return () => {
+          this.deferPolicies.delete(fn);
+        };
       },
-      list:()=>engine().cacheFiles(),
-      download:path=>engine().download(path),
-      release:paths=>engine().release(paths)
+      list: () => engine().cacheFiles(),
+      download: (path) => engine().download(path),
+      release: (paths) => engine().release(paths)
     };
     window.__NEXUS_SDK__ = Object.assign(this.sdk,{fileCache});
     window.dispatchEvent(new Event("nexus-sdk-ready"));
@@ -212,7 +214,12 @@ export default class NexusSyncPlugin extends Plugin {
       deviceName: this.settings.deviceName || "Obsidian Device",
       vaultFs: this.vaultFs,
       store: this.syncStore,
-      deferContent:path=>this.deferPolicy?.(path)??false,
+      deferContent: (path) => {
+        for (const fn of this.deferPolicies) {
+          if (fn(path)) return true;
+        }
+        return false;
+      },
       activeFiles:()=>this.httpClient.activeFiles(vaultId),
       onCacheChange:()=>this.sdk?.events.emit("cache:changed",{}),
       onCacheCollision:path=>{new Notice("本地文件与仅云端附件重名，请先修改本地文件名："+path)},
