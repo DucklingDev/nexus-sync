@@ -97,8 +97,29 @@ export class NexusHttpClient implements SyncTransport, RegistryTransport {
   }
 
   async getBlob(vaultId: string, sha256: string): Promise<ArrayBuffer> {
+    const url = this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(sha256)}`);
+    // Prefer native fetch() over Obsidian requestUrl() for binary blobs:
+    // on Android/iOS Capacitor, requestUrl marshals responses through Base64 JSON strings,
+    // which causes ~5x RAM spikes and OOM crashes on large files (e.g. 30-100MB books).
+    if (typeof fetch === "function") {
+      try {
+        const res = await fetch(url, {
+          method: "GET",
+          headers: this.authHeaders()
+        });
+        if (!res.ok) {
+          throw new Error(`getBlob failed (${res.status}): ${await res.text()}`);
+        }
+        return await res.arrayBuffer();
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("getBlob failed")) {
+          throw err;
+        }
+        // Fallback to requestUrl if fetch is blocked by CORS or mixed-content policy
+      }
+    }
     const res = await requestUrl({
-      url: this.buildUrl(`/api/v1/vaults/${encodeURIComponent(vaultId)}/blobs/${encodeURIComponent(sha256)}`),
+      url,
       method: "GET",
       headers: this.authHeaders(),
       throw: false
