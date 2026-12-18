@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +114,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/admin/gc", s.handleRunGC)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files", s.handleListFiles)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/content", s.handleGetFileContent)
+	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/upload", s.handleUploadFile)
 	s.mux.HandleFunc("DELETE /api/v1/vaults/{vaultId}/files", s.handleDeleteFile)
 	s.mux.HandleFunc("GET /api/v1/vaults/{vaultId}/files/{fileId}/versions", s.handleListFileVersions)
 	s.mux.HandleFunc("POST /api/v1/vaults/{vaultId}/files/{fileId}/restore", s.handleRestoreFileVersion)
@@ -930,6 +933,67 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		Mtime:       time.Now().UnixMilli(),
 		Deleted:     true,
 	})
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if res.Event.Seq > 0 {
+		s.hub.BroadcastExcept("", "sync.change", map[string]any{
+			"vaultId": vaultID,
+			"event":   res.Event,
+		})
+	}
+	s.hub.NotifyConsole()
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizePublisher(r) {
+		writeError(w, http.StatusUnauthorized, "admin login required")
+		return
+	}
+	vaultID := r.PathValue("vaultId")
+	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if reqPath == "" || isProtectedSyncPath(reqPath) {
+		writeError(w, http.StatusBadRequest, "invalid file path")
+		return
+	}
+
+	limited := io.LimitReader(r.Body, maxBlobSizeBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(data) > maxBlobSizeBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "file exceeds 100 MiB limit")
+		return
+	}
+
+	sum := sha256.Sum256(data)
+	shaHex := hex.EncodeToString(sum[:])
+	if err := s.syncSvc.Blobs().Put(shaHex, data); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to store blob")
+		return
+	}
+
+	existing, err := s.syncSvc.GetActiveFileByPath(r.Context(), vaultID, reqPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	input := syncsvc.PushInput{
+		Path:   reqPath,
+		SHA256: shaHex,
+		Size:   int64(len(data)),
+		Mtime:  time.Now().UnixMilli(),
+	}
+	if existing != nil {
+		input.FileID = existing.FileID
+		input.BaseVersion = existing.Version
+	}
+
+	res, err := s.syncSvc.PushFile(r.Context(), vaultID, "nexus-console", input)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return

@@ -29,6 +29,8 @@ function bootstrap(){
     list:()=>call("list"),
     set:(key:string,value:unknown,version:number)=>call("set",{key,value,version}),
     listFiles:()=>call("listFiles"),
+    readFileDataUrl:(path:string)=>call("readFileDataUrl",{path}),
+    uploadFile:(path:string,data:ArrayBuffer)=>call("uploadFile",{path,data}),
     previewFile:(path:string)=>call("previewFile",{path}),
     deleteFile:(path:string)=>call("deleteFile",{path}),
     onChange:(fn:()=>void)=>{listeners.add(fn);return ()=>listeners.delete(fn)}
@@ -158,6 +160,38 @@ export function ModuleFrame({info,api,apiBase="",token="",context,revision}:{
             if(!vault)throw Error("请先选择仓库");
             const res=await api(`/api/v1/vaults/${encodeURIComponent(vault)}/files`) as {files?:unknown[]};
             value=res?.files??[];
+          }
+          else if(data.method==="readFileDataUrl"){
+            if(!vault)throw Error("请先选择仓库");
+            const filePath=String((data.input as {path?:string})?.path??"");
+            if(!filePath)throw Error("文件路径不能为空");
+            const url=`${apiBase}/api/v1/vaults/${encodeURIComponent(vault)}/files/content?path=${encodeURIComponent(filePath)}`;
+            const headers:Record<string,string>={};
+            if(token)headers["Authorization"]=`Bearer ${token}`;
+            const res=await fetch(url,{headers});
+            if(!res.ok)throw Error(`HTTP ${res.status}`);
+            const blob=await res.blob();
+            value=await new Promise<string>((resolve,reject)=>{
+              const reader=new FileReader();
+              reader.onload=()=>resolve(String(reader.result??""));
+              reader.onerror=()=>reject(new Error("读取图片失败"));
+              reader.readAsDataURL(blob);
+            });
+          }
+          else if(data.method==="uploadFile"){
+            if(!vault)throw Error("请先选择仓库");
+            const payload=data.input as {path?:string;data?:ArrayBuffer};
+            const filePath=String(payload?.path??"");
+            if(!filePath||!(payload?.data instanceof ArrayBuffer))throw Error("无效的上传参数");
+            const url=`${apiBase}/api/v1/vaults/${encodeURIComponent(vault)}/files/upload?path=${encodeURIComponent(filePath)}`;
+            const headers:Record<string,string>={"Content-Type":"application/octet-stream"};
+            if(token)headers["Authorization"]=`Bearer ${token}`;
+            const res=await fetch(url,{method:"POST",headers,body:payload.data});
+            if(!res.ok){
+              const text=await res.text();
+              throw Error(text||`HTTP ${res.status}`);
+            }
+            value=await res.json();
           }
           else if(data.method==="previewFile"){
             const filePath=String((data.input as {path?:string})?.path??"");
